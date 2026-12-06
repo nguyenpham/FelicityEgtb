@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -17,8 +16,9 @@
 
 #include <thread>
 
-#include "../fegtb/fegtb.h"
-#include "../base/funcs.h"
+#include "fegtb/fegtb.h"
+#include "fegtb/fegtbio.h"
+#include "base/comm.h"
 
 #include "egtbgenfile.h"
 #include "egtbgendb.h"
@@ -28,7 +28,7 @@
 extern std::mutex printMutex;
 
 using namespace fegtb;
-using namespace bslib;
+using namespace banksia;
 
 static const int TmpHeaderSize = 16;
 static const i16 TmpHeaderSign = 2345;
@@ -55,6 +55,54 @@ std::string EgtbGenFile::getFlagTmpFileName(const std::string& folder) const {
 
 bool EgtbGenFile::readFromTmpFiles(const std::string& folder, int& ply, int& mPly)
 {
+    /// codebook cells (-cb): the codes mean nothing without the codebook, saved beside the temp files.
+    /// Temp files of the other kind (codes vs cells) are not used: the run starts again
+    {
+        std::ifstream cb(getCodebookTmpFileName(folder), std::ios::binary);
+        if (codebook != (bool)cb) {
+            return false;
+        }
+        if (codebook) {
+            int table[256];
+            if (!cb.read((char*)table, sizeof(table))) {
+                return false;
+            }
+            codebookInit();
+            for (auto c = 0; c < 256; c++) {
+                if (table[c] == EGTB_SCORE_MISSING || c == TB_ILLEGAL || c == TB_UNSET || c == TB_MISSING || c == TB_DRAW) {
+                    continue;
+                }
+                cbScore[c].store(table[c], std::memory_order_relaxed);
+                cbCode[table[c] + CbScoreOffset].store((i16)c, std::memory_order_relaxed);
+                cbUsed++;
+                cbNext = std::max(cbNext, c + 1);
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+
+            /// the overflow table (CodebookCells.md): its words, if any cell was escaped
+            std::ifstream ovf(getCodebookOverflowTmpFileName(folder), std::ios::binary);
+            if (ovf) {
+                u64 n = 0;
+                if (!ovf.read((char*)&n, sizeof(n))) {
+                    return false;
+                }
+                std::vector<u64> words(std::min<u64>(n, 1u << 20));
+                for (u64 done = 0; done < n; ) {
+                    auto k = std::min<u64>(n - done, words.size());
+                    if (!ovf.read((char*)words.data(), (std::streamsize)(k * sizeof(u64)))) {
+                        return false;
+                    }
+                    for (u64 i = 0; i < k; i++) {
+                        auto key = (words[i] >> 16) - 1;
+                        codebookOverflowPut((i64)(key >> 1), static_cast<Side>(key & 1), (int)(i16)(u16)(words[i] & 0xffff));
+                    }
+                    done += k;
+                }
+                /// all codes were given out when it was written
+                cbNext = CbEscape;
+            }
+        }
+    }
     ply = readFromTmpFile(folder, Side::black);
     mPly = readFromTmpFile(folder, Side::white);
     return ply >= 0 && mPly >= 0 && (flags == nullptr || readFlagTmpFile(folder));
@@ -62,6 +110,37 @@ bool EgtbGenFile::readFromTmpFiles(const std::string& folder, int& ply, int& mPl
 
 bool EgtbGenFile::writeTmpFiles(const std::string& folder, int ply, int mPly)
 {
+    if (codebook) {
+        int table[256];
+        for (auto c = 0; c < 256; c++) table[c] = codebookScore((u8)c);
+        std::ofstream cb(getCodebookTmpFileName(folder), std::ios::binary | std::ios::trunc);
+        if (!cb.write((const char*)table, sizeof(table))) {
+            return false;
+        }
+        /// the overflow table: a count, then its non-empty words (stale ones too, harmless)
+        auto ovfName = getCodebookOverflowTmpFileName(folder);
+        std::remove(ovfName.c_str());
+        if (auto tab = cbOvf.load()) {
+            std::ofstream ovf(ovfName, std::ios::binary | std::ios::trunc);
+            u64 n = 0;
+            for (u64 h = 0; h <= cbOvfMask; h++) n += tab[h].load() != 0;
+            if (!ovf.write((const char*)&n, sizeof(n))) {
+                return false;
+            }
+            std::vector<u64> words;
+            words.reserve(1u << 20);
+            for (u64 h = 0; h <= cbOvfMask; h++) {
+                auto e = tab[h].load();
+                if (e) words.push_back(e);
+                if (words.size() == words.capacity() || (h == cbOvfMask && !words.empty())) {
+                    if (!ovf.write((const char*)words.data(), (std::streamsize)(words.size() * sizeof(u64)))) {
+                        return false;
+                    }
+                    words.clear();
+                }
+            }
+        }
+    }
     return writeTmpFile(folder, Side::black, ply)
     && writeTmpFile(folder, Side::white, mPly)
     && (flags == nullptr || writeFlagTmpFile(folder))
@@ -83,24 +162,47 @@ int EgtbGenFile::readFromTmpFile(const std::string& folder, Side side)
     return readFromTmpFile(folder, side, 0, sz, pBuf[sd]);
 }
 
-u32 EgtbGenFile::checksum(void* data, i64 len) const
+/// The checksum of the words [from, to) of p, from is a multiple of 4 (the shift starts at 0)
+static u32 checksumPart(const u32* p, i64 from, i64 to)
 {
-    assert(data && len > 0);
-    
     u32 checksum = 0;
     unsigned shift = 0;
-    
-    auto n = len / sizeof(u32);
-    u32 *p = (u32*)data, *e = p + n;
-    
-    for (; p < e; p++) {
-        checksum += (*p << shift);
+    for (auto i = from; i < to; i++) {
+        checksum += (p[i] << shift);
         shift += 8;
         if (shift == 32) {
             shift = 0;
         }
     }
-    
+    return checksum;
+}
+
+u32 EgtbGenFile::checksum(void* data, i64 len) const
+{
+    assert(data && len > 0);
+
+    /// By all threads: the shift of a word depends only on its index
+    /// modulo 4 and the sum is modulo 2^32, so the parts (each starting at a multiple of 4
+    /// words) add up to the value of a single loop
+    auto n = (i64)(len / sizeof(u32));
+    const u32* p = (const u32*)data;
+    auto threads = (i64)std::max(1, MaxGenExtraThreads + 1);
+    if (threads == 1 || n < 4 * 1024 * 1024) {
+        return checksumPart(p, 0, n);
+    }
+
+    std::vector<u32> parts((size_t)threads, 0);
+    std::vector<std::thread> threadVec;
+    for (i64 t = 0; t < threads; t++) {
+        auto from = (n * t / threads) & ~3LL;
+        auto to = t + 1 == threads ? n : ((n * (t + 1) / threads) & ~3LL);
+        threadVec.emplace_back([=, &parts]() { parts[(size_t)t] = checksumPart(p, from, to); });
+    }
+    u32 checksum = 0;
+    for (i64 t = 0; t < threads; t++) {
+        threadVec[(size_t)t].join();
+        checksum += parts[(size_t)t];
+    }
     return checksum;
 }
 
@@ -134,12 +236,13 @@ int EgtbGenFile::readFromTmpFile(const std::string& folder, Side side, i64 fromI
 
     if (ok) {
         file.seekg((i64)(TmpHeaderSize + fromOfs));
-        file.read(toBuf, bufsz);
+        /// in pieces: one read over 2 GB reads nothing (fegtbio.h); a short file is an error
+        ok = egtbRead(file, toBuf, bufsz);
     }
 
     if (!ok) {
         if (egtbVerbose) {
-            std::cerr << "Error: cannot read tmp file: " << fileName << ", sd: " << Funcs::side2String(side, false) << std::endl;
+            std::cerr << "Error: cannot read tmp file: " << fileName << ", sd: " << side2String(side, false) << std::endl;
         }
         file.close();
         return -1;
@@ -154,7 +257,7 @@ int EgtbGenFile::readFromTmpFile(const std::string& folder, Side side, i64 fromI
     if (fromIdx == 0 && toIdx == getSize()) {
         auto sum = checksum(pBuf[sd], bufsz);
         if (tmpHeader.checksum != sum) {
-            std::cerr << "Error: checksum failed for temp file side " << Funcs::side2String(side, false) << ". Ignored that file." << std::endl;
+            std::cerr << "Error: checksum failed for temp file side " << side2String(side, false) << ". Ignored that file." << std::endl;
             return -1;
         }
     }
@@ -182,7 +285,7 @@ bool EgtbGenFile::readFlagTmpFile(const std::string& folder)
 
     if (ok) {
         file.seekg((i64)(TmpHeaderSize));
-        file.read((char*)flags, bufsz);
+        ok = egtbRead(file, (char*)flags, bufsz); /// std::atomic<uint8_t> has the layout of uint8_t
     }
 
     if (!ok) {
@@ -194,7 +297,7 @@ bool EgtbGenFile::readFlagTmpFile(const std::string& folder)
 
     file.close();
 
-    auto sum = checksum(flags, bufsz);
+    auto sum = checksum((void*)flags, bufsz);
     if (tmpHeader.checksum != sum) {
         if (egtbVerbose)
             std::cerr << "Error: cannot read data for flags (checksum failed) with temp file " << fileName << std::endl;
@@ -219,10 +322,10 @@ bool EgtbGenFile::writeFlagTmpFile(const std::string& folder)
 
     TmpHeader tmpHeader;
     tmpHeader.sign = TmpHeaderSign2;
-    tmpHeader.checksum = checksum(flags, bufsz);
+    tmpHeader.checksum = checksum((void*)flags, bufsz);
     outfile.seekp(0);
 
-    if (outfile.write((char *)&tmpHeader, TmpHeaderSize) && outfile.write((char*)flags, bufsz)) {
+    if (outfile.write((char *)&tmpHeader, TmpHeaderSize) && egtbWrite(outfile, (char*)flags, bufsz)) {
         outfile.close();
         if (egtbVerbose)
             std::cout << "Successfully save to flag tmp, file: " << fileName << std::endl;
@@ -264,8 +367,9 @@ bool EgtbGenFile::writeTmpFile(const std::string& folder, Side side, int loop)
 
     outfile.seekp(0);
 
+    /// in pieces: ONE write of more than 2 GB never returns (MinGW libstdc++, fegtbio.h)
     if (outfile.write((char *)&tmpHeader, TmpHeaderSize) &&
-        outfile.write(pBuf[sd], bufSz)) {
+        egtbWrite(outfile, pBuf[sd], bufSz)) {
         outfile.close();
         if (egtbVerbose)
             std::cout << "Successfully save to tmp sd " << sd << ", at " << loop << ", file: " << fileName << std::endl;
@@ -284,5 +388,9 @@ void EgtbGenFile::removeTmpFiles(const std::string& folder) const
         std::remove(fileName.c_str());
     }
     auto fileName = getFlagTmpFileName(folder);
+    std::remove(fileName.c_str());
+    fileName = getCodebookTmpFileName(folder);
+    std::remove(fileName.c_str());
+    fileName = getCodebookOverflowTmpFileName(folder);
     std::remove(fileName.c_str());
 }

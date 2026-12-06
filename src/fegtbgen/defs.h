@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -18,6 +17,10 @@
 #ifndef Defs_h
 #define Defs_h
 
+#include <string>
+
+#include "base/types.h"
+
 #define EGTB_SCORE_MAX                      245
 
 
@@ -25,15 +28,36 @@
     #define uint unsigned int
 #endif
 
-#define i64 int64_t
+#ifdef _WIN32
+#define STRING_PATH_SLASH "\\"
+#define CHAR_PATH_SLASH '\\'
+#else
+#define STRING_PATH_SLASH "/"
+#define CHAR_PATH_SLASH '/'
+#endif
+
+namespace fegtb {
+    inline banksia::Side getXSide(banksia::Side side)
+    {
+        return side == banksia::Side::white ? banksia::Side::black : banksia::Side::white;
+    }
+
+    const int ROOK = static_cast<int>(banksia::PieceType::rook);
+
+#ifdef _CHESS_
+    const int FirstAttacker = banksia::QUEEN;
+
+#define COL(pos) ((pos) & 7)
+#define ROW(pos) ((pos) >> 3)
+#else
+    const int FirstAttacker = ROOK;
+#endif
+} // namespace fegtb
 
 
 enum CompressMode {
     compress_none, compress, compress_optimizing
 };
-
-//#define EGTBLU_FILENAME_EXT             ".ltb"
-//#define EGTBLU_ZIP_FILENAME_EXT         ".zlt"
 
 ////////////////////////////////////
 
@@ -68,10 +92,5 @@ enum DataItemMode {
 
 #define MoveMAX                         200
 #define PlyMAX                          200
-
-//#define TB_ID_MAIN_V1                   556678
-//#define EGTB_ID_MAIN_V2                 556679
-//#define EGTB_ID_MAIN_V3                 556681
-
 
 #endif /* Defs_h */

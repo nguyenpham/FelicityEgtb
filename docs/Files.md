@@ -4,10 +4,10 @@
 Source code
 ===========
 There are three main types:
-- Pure chess library. Those files have the namespace name “bslib” (those files are taken from Banksia project). The chessboard uses mailbox representation and supports variants of chess, Xiangqi, Jeiqi. It is easy to support almost all chess variants
+- Pure chess library (`src/base`, `src/chess`, `src/xq`). The namespace is `banksia`: the code is a simplified version of the board code of the Banksia tournament manager; see [Core.md](Core.md). The chessboard uses mailbox representation and supports chess and Xiangqi (Jieqi was dropped)
 - EGTB probe library. The folder is fegtb. The namespace is “fegtb”
 - EGTB generator. The folder is fegtbgen. The namespace is “fegtb”
-- File names: some file names end with "_cs" for chess, "_xq" for Xiangqi/Jeiqi
+- File names: some file names end with "_cs" for chess, "_xq" for Xiangqi/Jieqi
 
 You should copy/integrate 1 and 2 into your chess engines or any projects you want to use our Felicity EGTB. All are designed to reduce conflict when integrating with existing chess codes. You may reuse them for chess purposes or replace them with your ones.
 
@@ -27,7 +27,7 @@ We use the name of an endgame as its file name. An endgame typically has two fil
 Extensions
 ----------
 - side: .w. for white, .b. for black
-- extension: .fegtb for chess, .fegxq for Xiangqi, .fegjq for Jiangqi.
+- extension: .fegtb for chess, .fexq for Xiangqi
 
 Examples: krnkn.w.fegtb
 

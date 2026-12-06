@@ -28,7 +28,7 @@ For example, the endgame "krk" has k0, r0, k1 are positions of the first king, t
 
 The chess Pawns have a limited area to display on the chessboard. They should be on 6 middle ranks but the first and the last ranks. That means Pawns can be located on 48 cells and their index should be in the range of [0, 47].
 
-Xiangqi and Jeiqi can index their pieces in the simplest and similar way, with the range of [0, 89] for non-Pawn pieces, [0, 54] for Pawns, [0, 8] for Kings, [0, 4] for Advisors, and [0, 6] for Elephants.
+Xiangqi and Jieqi can index their pieces in the simplest and similar way, with the range of [0, 89] for non-Pawn pieces, [0, 54] for Pawns, [0, 8] for Kings, [0, 4] for Advisors, and [0, 6] for Elephants.
 
 Index space
 ===========
@@ -90,7 +90,7 @@ Similar pieces, say two white Rooks, could combine, and swape their positions to
 For example, for two similar pieces, when using the simple way, their range is 64 * 64 = 4096. When combined, their range is 2016, half size only.
 
 
-2. Xiangqi and Jeiqi symmetries
+2. Xiangqi and Jieqi symmetries
 ===============================
 
 

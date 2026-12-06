@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -26,20 +25,18 @@ void ThreadMng::setupThreadRecords(i64 size) {
     
     threadRecordVec.clear();
     if (extThreadCnt > 0) {
-        i64 blockSize = size / (extThreadCnt + 1);
-        EgtbGenThreadRecord mainRecord(0, 0, blockSize);
-        threadRecordVec.push_back(mainRecord);
+        /// even block size: the flag buffer uses one byte for two indexes, keep each byte in one thread range
+        i64 blockSize = (size / (extThreadCnt + 1)) & ~1LL;
+        threadRecordVec.emplace_back(0, 0, blockSize);
         
         for (int i = 1; i <= extThreadCnt; ++i) {
             i64 fromIdx = blockSize * i;
             i64 toIdx = i == extThreadCnt ? size : (fromIdx + blockSize);
-            EgtbGenThreadRecord record(i, fromIdx, toIdx);
-            threadRecordVec.push_back(record);
+            threadRecordVec.emplace_back(i, fromIdx, toIdx);
         }
         return;
     }
     
-    EgtbGenThreadRecord mainRecord(0, 0, size);
-    threadRecordVec.push_back(mainRecord);
+    threadRecordVec.emplace_back(0, 0, size);
 }
 

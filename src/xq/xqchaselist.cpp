@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -20,12 +19,10 @@
 #include <iostream>
 #include <assert.h>
 
-//#include "OpBoard.h"
-
 #ifdef _FELICITY_XQ_
 
 
-using namespace bslib;
+using namespace banksia;
 
 /*
  * ignoreSubverstProtection is used to run the special code to solve game diagrams 39, 40, 41 and 61
@@ -44,7 +41,14 @@ void XqChaseList::build(XqBoard& board, Side side)
     auto xside = BoardCore::xSide(side);
     auto incheck = board.isIncheck(side);
 
-    for (auto && move : board.gen(side)) {
+    /// Move lists kept by the thread and reused: a new vector of 250 reserved moves for the list, and
+    /// another for every capture's recaptures, would be a large part of the chase search.
+    /// build() does not call itself, so one pair of buffers per thread is enough; same moves, same order
+    static thread_local std::vector<MoveFull> moves, reCapMoves;
+    moves.clear();
+    board.gen(moves, side);
+
+    for (auto && move : moves) {
         auto victim = board.getPiece(move.dest);
 
         /// Work with capture moves only
@@ -53,13 +57,13 @@ void XqChaseList::build(XqBoard& board, Side side)
         }
         
         /// checking the opponent -> illegal status -> clear the list
-        if (victim.type == PieceType::king) {
+        if (victim.type == KING) {
             list.clear();
             break;
         }
 
         /// allow to chase pawn at home
-        if (victim.type == PieceType::pawn &&
+        if (victim.type == static_cast<int>(PieceType::pawn) &&
              ( (victim.side == Side::white && move.dest >= 45)
             || (victim.side == Side::black && move.dest < 45))) {
             continue;
@@ -96,16 +100,16 @@ void XqChaseList::build(XqBoard& board, Side side)
              * Except attacker is a rook, capture a rook won't be considered having a protector
              */
             if (    !incheck
-                    && (victim.type != PieceType::rook || attacker.type == PieceType::rook)
-                    && attacker.type != PieceType::king
+                    && (victim.type != static_cast<int>(PieceType::rook) || attacker.type == static_cast<int>(PieceType::rook))
+                    && attacker.type != KING
                     ) {
                 /*
                  * We will check if the being attack side could capture back but count legal ones only. If it could legally, the capture piece is actually protected
                  */
-                std::vector<MoveFull> reCapMoves;
+                reCapMoves.clear();
                 board.gen(reCapMoves, xside);
 
-                for (int j = 0; j < reCapMoves.size(); j++)
+                for (size_t j = 0; j < reCapMoves.size(); j++)
                 {
                     auto& reCapMove = reCapMoves[j];
                     if (move.dest != reCapMove.dest) {
@@ -131,12 +135,12 @@ void XqChaseList::build(XqBoard& board, Side side)
                          */
 
                         if (ignoreSubverstProtection) {
-                            if (attacker.type != PieceType::rook && attacker.type != PieceType::cannon) {
+                            if (attacker.type != static_cast<int>(PieceType::rook) && attacker.type != static_cast<int>(PieceType::cannon)) {
                                 break;
                             }
 
                             auto guarder = board.getPiece(reCapMove.from).type;
-                            if (guarder == PieceType::rook || guarder == PieceType::cannon) {
+                            if (guarder == static_cast<int>(PieceType::rook) || guarder == static_cast<int>(PieceType::cannon)) {
                                 auto r1 = move.from / 9, r0 = reCapMove.from / 9;
                                 if (r0 == r1) {
                                     auto c1 = move.from % 9, c0 = move.dest % 9, c2 = reCapMove.from % 9;
@@ -160,14 +164,12 @@ void XqChaseList::build(XqBoard& board, Side side)
             XqChaseRecord chaseRecord(attacker, move.from, victim, move.dest, beProtected);
             list.push_back(chaseRecord);
 
-            //qDebug("XqChaseList::build, added chaseRecord = %s", chaseRecord.toString().c_str());
         }
 
         board.takeBack(hist);
     }
     
     if (!list.empty() && kingPawnChases()) {
-//    if (!list.empty() && (kingPawnChases() || beingProtected())) {
         list.clear();
     }
 }
@@ -247,7 +249,6 @@ bool XqChaseList::isThereAttack(int fromPieceIdx, int toPieceIdx) const {
 bool XqChaseList::kingPawnChases() const {
     assert(!list.empty());
 
-//    std::string aComment;
     for (auto && record : list) {
         /*
          * AFX RULES
@@ -261,8 +262,7 @@ bool XqChaseList::kingPawnChases() const {
          * King and/or pawns can chase
          * Diagrams: 67, 68, 68, 70, 72, 73,
          */
-        if (record.attacker.type == PieceType::king || record.attacker.type == PieceType::pawn) {
-//            aComment = "King or Pawns can legally chase (term: 3. General Rules, 3) allow \"when one of chasing pieces is a pawn or a king\" & 9) \"A king or a pawn chasing any piece perpetually will be ruled as a draw. A king or a pawn, in combination with another piece, chasing pertually on a piece will also be ruled as a draw\" (diagrams: 67, 68, 68, 70, 72, 73))";
+        if (record.attacker.type == KING || record.attacker.type == static_cast<int>(PieceType::pawn)) {
             continue;
         }
         /*
@@ -271,17 +271,15 @@ bool XqChaseList::kingPawnChases() const {
          * Diagrams: 42, 43, 44, 60
          */
         assert(record.victimPos >= 0 && record.victimPos < 90);
-        if (record.victim.type == PieceType::pawn &&
+        if (record.victim.type == static_cast<int>(PieceType::pawn) &&
             ((record.victim.side == Side::white && record.victimPos >= 45) ||
              (record.victim.side == Side::black && record.victimPos < 45))) {
             // the chase is allow (the Pawn must be at home)
-//            aComment = "Pawns which are not crossed the river can be legally chased (term: 3. General Rules, 3) Perpetual chase of one piece on another (other than a pawn that has yet to cross the river) will ruled as a loss (diagrams: 42, 43, 44, 60).";
             continue;
         }
         return false;
 
     }
-//    comments.push_back(aComment);
     return true;
 }
 
@@ -329,7 +327,6 @@ std::string XqChaseList::toString() const {
     for(auto && record : list) {
         stringStream << record.toString() << "; "; // std::endl;
     }
-//    stringStream << std::endl;
     return stringStream.str();
 }
 

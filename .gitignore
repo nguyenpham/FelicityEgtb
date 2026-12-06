@@ -22,8 +22,12 @@ commit.sh
 
 *.zip
 
-./exect/
-./exect/*
+exect/*.o
+exect/*.obj
+exect/fegtb
+exect/fegtb.exe
+exect/fegtbxq.exe
+build/
 fegtb.exe
 
 x64

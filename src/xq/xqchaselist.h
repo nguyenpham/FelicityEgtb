@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -29,9 +28,7 @@
 
 #ifdef _FELICITY_XQ_
 
-#define _DEBUG_PRINT_
-
-namespace bslib {
+namespace banksia {
 
 
 class XqChaseList
@@ -90,7 +87,7 @@ public:
     }
 };
 
-} // bslib
+} // namespace banksia
 
 #endif // _FELICITY_XQ_
 

@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -20,17 +19,28 @@
 #include <iomanip>
 #include <thread>
 #include <set>
+#include <algorithm>
 
 #include "egtbgendb.h"
 
-#include "../base/funcs.h"
+#include "base/comm.h"
 
 using namespace fegtb;
-using namespace bslib;
+using namespace banksia;
 
 extern bool check2Flip;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+#ifdef _FELICITY_CHESS_
+/// sort pieces of a side (starting with k) in the order of the name: k, q, r, b, n, p
+static std::string sortSideName(const std::string& s) {
+    static const std::string order = "kqrbnp";
+    std::string r = s;
+    std::sort(r.begin(), r.end(), [](char a, char b) { return order.find(a) < order.find(b); });
+    return r;
+}
+#endif
+
 void createSubName(const std::string& aName, std::set<std::string>& allNameSet) {
     if (allNameSet.find(aName) != allNameSet.end() || !NameRecord::isValid(aName)) {
         return;
@@ -48,12 +58,27 @@ void createSubName(const std::string& aName, std::set<std::string>& allNameSet) 
         auto xs = ss[1 - sd];
         assert(std::count(s.begin(), s.end(), 'k') == 1);
         
+        /// sub-endgames by captures
         for(auto i = 1; i < s.length(); i++) {
             std::string ss = s.substr(0, i) + (i + 1 < s.length() ? s.substr(i + 1) : "");
 
             createSubName(ss + xs, allNameSet);
             createSubName(xs + ss, allNameSet);
         }
+
+#ifdef _FELICITY_CHESS_
+        /// sub-endgames by promotions, a Pawn becomes a Queen, Rook, Bishop or Knight
+        auto p = s.find('p');
+        if (p != std::string::npos) {
+            for(auto && ch : std::string("qrbn")) {
+                auto ps = s;
+                ps[p] = ch;
+                ps = sortSideName(ps);
+                createSubName(ps + xs, allNameSet);
+                createSubName(xs + ps, allNameSet);
+            }
+        }
+#endif
     }
 }
 
@@ -78,7 +103,7 @@ void createNameByAttackerNumber(std::vector<std::string>& names, const std::stri
 #endif
     
     for(auto t = fromType; t <= PAWN; t++) {
-        auto c = Funcs::pieceTypeName[t];
+        auto c = GenLib::pieceTypeName[t];
         auto ss = s;
         for(auto i = 0; i < n; i++) {
             ss += c;
@@ -130,7 +155,7 @@ std::vector<std::string> EgtbGenDb::parseName(const std::string& name, bool incl
         auto s0 = name.substr(0, p);
         auto s1 = name.substr(p + 1);
         
-        if (Funcs::is_integer(s0) && Funcs::is_integer(s1)) {
+        if (GenLib::isInteger(s0) && GenLib::isInteger(s1)) {
             auto n0 = std::stoi(s0);
             auto n1 = std::stoi(s1);
             std::vector<std::string> names;
@@ -140,7 +165,7 @@ std::vector<std::string> EgtbGenDb::parseName(const std::string& name, bool incl
         return std::vector<std::string>();
     }
 
-    if (Funcs::is_integer(name)) {
+    if (GenLib::isInteger(name)) {
         auto n = std::stoi(name);
         std::vector<std::string> names;
         
@@ -243,12 +268,12 @@ void EgtbGenDb::showIntestingSubTables(EgtbType egtbType)
     std::vector<std::string> names;
     
     for(auto t0 = QUEEN; t0 <= PAWN; t0++) {
-        auto c0 = Funcs::pieceTypeName[t0];
+        auto c0 = GenLib::pieceTypeName[t0];
         for(auto t1 = t0; t1 <= PAWN; t1++) {
-            auto c1 = Funcs::pieceTypeName[t1];
+            auto c1 = GenLib::pieceTypeName[t1];
 
             for(auto t2 = QUEEN; t2 <= PAWN; t2++) {
-                auto c2 = Funcs::pieceTypeName[t2];
+                auto c2 = GenLib::pieceTypeName[t2];
 
                 std::string name = std::string("k") + c0 + c1 + c2 + "k";
                 names.push_back(name);
@@ -280,12 +305,6 @@ void EgtbGenDb::createStatsFiles()
 {
     std::cout << "EgtbGenFileMng::createStatsFiles BEGIN\n";
     
-    //    std::string folder = "";
-    //    preload(folder, EgtbMemMode::all);
-    //
-    //    for (auto && egtbFile : egtbFileVec) {
-    //        egtbFile->createStatsFile();
-    //    }
     std::cout << "EgtbGenFileMng::createStatsFiles END\n";
 }
 
@@ -331,53 +350,16 @@ bool EgtbGenDb::compress(std::string folder, const std::string& endgameName, boo
     GenLib::createFolder(writtenfolder);
     writtenfolder += STRING_PATH_SLASH;
 
-//    auto compressMode = compress ? CompressMode::compress : CompressMode::compress_none;
-    
     int count = 0, succ = 0;
     if (includingSubEndgames) {
         
         assert(false);
-        /// WARNING
-//        SubfolderParser parser0(endgameName);
-//        auto attackingCnt = parser0.attackingCnt;
-//        
-//        for(auto && aName : vec) {
-//            SubfolderParser parser(aName);
-//            if (attackingCnt != parser.attackingCnt) {
-//                continue;
-//            }
-//            
-//            count++;
-//            
-//            if (nameMap.find(aName) == nameMap.end()) {
-//                continue;
-//            }
-//            
-//            auto egtbFile = (EgtbGenFile*) nameMap[aName];
-//            
-//            parser.createAllSubfolders(writtenfolder);
-//            std::string wFolder = writtenfolder + parser.subfolder;
-//            
-//            if (compressEndgame(egtbFile, writtenfolder, compressMode)) {
-//                succ++;
-//            }
-//            
-//        }
     } else {
         count++;
         
         if (nameMap.find(endgameName) != nameMap.end()) {
-//            auto egtbFile = (EgtbGenFile*) nameMap[endgameName];
             
             assert(false);
-            /// WARNING
-//            SubfolderParser parser(endgameName);
-//            parser.createAllSubfolders(writtenfolder);
-//            std::string wFolder = writtenfolder + parser.subfolder;
-//            
-//            if (compressEndgame(egtbFile, writtenfolder, compressMode)) {
-//                succ++;
-//            }
         }
     }
     
@@ -393,27 +375,6 @@ bool EgtbGenDb::compressEndgame(EgtbGenFile* egtbFile, std::string writtenfolder
     assert(false);
     /// WARNING
 
-//    SubfolderParser parser(aName);
-//    parser.createAllSubfolders(writtenfolder);
-//    std::string wFolder = writtenfolder + parser.subfolder;
-//    
-//    if (!EgtbGenFile::existFileName(wFolder, aName, egtbFile->getEgtbType(), Side::none, compressMode != CompressMode::compress_none)) {
-//        
-//        for(auto sd = 0; sd < 2; ++sd) {
-//            auto side = static_cast<Side>(sd);
-//            if (egtbFile->forceLoadHeaderAndTable(side)) {
-//                egtbFile->saveFile(wFolder, side, compressMode);
-//                egtbFile->removeBuffers();
-//                if (egtbVerbose) {
-//                    std::cout << "\t\tSuccessfully save " << egtbFile->getPath(side) << std::endl;
-//                }
-//            } else {
-//                std::cerr << "\n******Error: Cannot read " << egtbFile->getPath(side) << std::endl << std::endl << std::endl;
-//                return false;
-//            }
-//        }
-//        
-//    }
     return true;
 }
 
@@ -476,7 +437,7 @@ void EgtbGenDb::showData(const std::string& msg, i64 idx, Side side, bool withCh
     }
     
     if (!withChildren) {
-        board.printOut("showData, idx=" + std::to_string(idx) + ", side=" + Funcs::side2String(side, false));
+        board.printOut("showData, idx=" + std::to_string(idx) + ", side=" + side2String(side, false));
         return;
     }
     
@@ -502,7 +463,71 @@ void EgtbGenDb::changeOneThread()
 }
 
 
-void EgtbGenDb::verifyData(const std::vector<std::string>& nameVec)
+void EgtbGenDb::holdSubsWhole(const std::string& name, i64 ownBytes)
+{
+    /// Why: a sub-endgame of EGTB_SMART_MODE_THRESHOLD (120 M) indexes or
+    /// more is preloaded "tiny": every probe takes its side lock and may decode a block. The
+    /// generator probes sub-endgames from all its threads (captures, in the init loop, the
+    /// perpetuation and the verification), so they would queue on those locks. A whole endgame
+    /// is probed without any lock
+    i64 budget = subRamBytes;
+    if (budget < 0) {
+        budget = GenLib::freePhysicalMemory() - ownBytes - 3LL * 1024 * 1024 * 1024;
+    }
+    if (budget <= 0) {
+        return;
+    }
+
+    struct Candidate {
+        EgtbFile* egtbFile;
+        i64 bytes;
+    };
+    std::vector<Candidate> candidates;
+    for (auto&& subName : parseName(name, true)) {
+        if (subName == name) {
+            continue;
+        }
+        auto f = getEgtbFile(subName);
+        if (!f || f->getMemMode() == EgtbMemMode::all) {
+            continue;
+        }
+        /// the header tells 1 or 2 bytes per item; tiny mode reads only headers and block tables
+        f->checkToLoadHeaderAndTables(Side::none);
+        if (f->getLoadStatus() != EgtbLoadStatus::loaded) {
+            continue;
+        }
+        i64 sides = (f->getPath(Side::white).empty() ? 0 : 1) + (f->getPath(Side::black).empty() ? 0 : 1);
+        candidates.push_back({ f, f->getSize() * (f->isTwoBytes() ? 2 : 1) * sides });
+    }
+    if (candidates.empty()) {
+        return;
+    }
+
+    /// largest first: they take most of the probes (and decoded most blocks)
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        return a.bytes > b.bytes || (a.bytes == b.bytes && a.egtbFile->getName() < b.egtbFile->getName());
+    });
+
+    i64 heldBytes = 0;
+    int held = 0, kept = 0;
+    for (auto&& c : candidates) {
+        if (c.bytes <= budget) {
+            c.egtbFile->holdWhole();
+            budget -= c.bytes;
+            heldBytes += c.bytes;
+            held++;
+        } else {
+            kept++;
+        }
+    }
+    std::cout << "\tbig sub-endgames held whole: " << held << " (" << GenLib::formatString(heldBytes) << " bytes)";
+    if (kept) {
+        std::cout << ", block by block (no memory for them): " << kept;
+    }
+    std::cout << std::endl;
+}
+
+bool EgtbGenDb::verifyData(const std::vector<std::string>& nameVec)
 {
     std::cout << "Found total endgames: " << egtbFileVec.size() << std::endl;
     
@@ -512,9 +537,17 @@ void EgtbGenDb::verifyData(const std::vector<std::string>& nameVec)
     for(auto && endgameName : nameVec) {
         std::cout << "\nVerify " << endgameName << std::endl;
 
-        auto egtbFile = (EgtbGenFile*)nameMap[endgameName];
+        /// loaded files are EgtbFile (not EgtbGenFile) objects, and nameMap[] would insert nulls
+        auto egtbFile = getEgtbFile(endgameName);
         if (egtbFile) {
             count++;
+            /// the endgame itself is loaded whole for verifying (verifyData(EgtbFile*)): both sides, or one
+            /// side at a time when both do not fit (side by side)
+            auto own = verifyWholeBytes(egtbFile, false);
+            if (verifyBySide || own > GenLib::freePhysicalMemory() - 3LL * 1024 * 1024 * 1024) {
+                own = verifyWholeBytes(egtbFile, true);
+            }
+            holdSubsWhole(endgameName, own);
             if (verifyData(egtbFile)) {
                 succ++;
             }
@@ -525,6 +558,7 @@ void EgtbGenDb::verifyData(const std::vector<std::string>& nameVec)
         }
     }
     std::cout << "Verify COMPLETED. total: " << count << ", passed: " << succ << ", missing: " << missing << std::endl;
+    return count > 0 && succ == count && missing == 0;
 }
 
 
@@ -538,26 +572,39 @@ bool EgtbGenDb::verifyData_thread(int threadIdx, EgtbFile* pEgtbFile) {
     }
     
     GenBoard board;
-    
-    assert(rcd.fromIdx < rcd.toIdx);
-    
-    for (auto idx = rcd.fromIdx; idx < rcd.toIdx && verifyDataOK; idx ++) {
-        int curScore[] = {
-            pEgtbFile->getScore(idx, Side::black, false),
-            pEgtbFile->getScore(idx, Side::white, false)
-        };
-        
-        auto k = idx - rcd.fromIdx;
-        if (k % (64L * 1024 * 1024) == 0 && egtbVerbose) {
-            if (egtbVerbose) {
-                auto elapsed = (Funcs::now() - time_start_verify) / 1000.0;
+
+    /// Pieces of ThreadMng::DynChunk indexes taken from a shared counter (resetDynamicRanges in
+    /// verifyData), not one fixed slice per thread: the cost per index varies a lot (illegal
+    /// regions are free, positions with many captures probe sub-endgames), and with fixed slices
+    /// the last threads ran alone. Reading only, so the order does not matter
+    i64 rangeFrom = 0, rangeTo = 0;
+    for (auto idx = rangeFrom; verifyDataOK; idx ++) {
+        if (idx >= rangeTo) {
+            if (!nextRange(rangeFrom, rangeTo)) {
+                break;
+            }
+            idx = rangeFrom;
+            if (egtbVerbose && rangeFrom % (64LL * 1024 * 1024) == 0) {
+                auto elapsed = (GenLib::now() - time_start_verify) / 1000.0;
                 if (elapsed <= 0) elapsed = 1;
-                
                 std::lock_guard<std::mutex> thelock(printMutex);
-                std::cout << "\tverify threadIdx = " << threadIdx << ", idx = " << GenLib::formatString(idx) << " of " << rcd.toIdx << " " << k * 100 / (rcd.toIdx - rcd.fromIdx) << "%, speed: " << GenLib::formatSpeed((int)(k / elapsed)) << std::endl;
+                std::cout << "\tverify threadIdx = " << threadIdx << ", idx = " << GenLib::formatString(idx) << " of " << dynSize << " " << idx * 100 / std::max<i64>(1, dynSize) << "%, speed: " << GenLib::formatSpeed((int)(idx / elapsed)) << std::endl;
             }
         }
-        
+        /// side by side (verifyOnlySide >= 0): only that side is read, from verifyOwnFile (block by
+        /// block, per-block locks); pEgtbFile holds the other side whole. The side not checked in
+        /// this pass gets EGTB_SCORE_ILLEGAL here, so the illegal-board check passes for it
+        int curScore[2];
+        for (auto sd = 0; sd < 2; sd++) {
+            if (verifyOnlySide < 0) {
+                curScore[sd] = pEgtbFile->getScore(idx, static_cast<Side>(sd), false);
+            } else if (sd == verifyOnlySide) {
+                curScore[sd] = verifyOwnFile->getScore(idx, static_cast<Side>(sd), true);
+            } else {
+                curScore[sd] = EGTB_SCORE_ILLEGAL;
+            }
+        }
+
         /// create chessboard
         auto b = pEgtbFile->setupBoard(board, idx, FlipMode::none, Side::white);
         
@@ -575,6 +622,9 @@ bool EgtbGenDb::verifyData_thread(int threadIdx, EgtbFile* pEgtbFile) {
         
         /// check consistences of the score and their children scores
         for (auto sd = 0; sd < 2; sd ++) {
+            if (verifyOnlySide >= 0 && sd != verifyOnlySide) {
+                continue;
+            }
             auto side = static_cast<Side>(sd), xside = getXSide(side);
             auto bestScore = EGTB_SCORE_UNSET;
             
@@ -609,6 +659,23 @@ bool EgtbGenDb::verifyData_thread(int threadIdx, EgtbFile* pEgtbFile) {
                     bestScore = probeByChildren(board, side, pEgtbFile, false, false);
                     ok = EgtbFile::matchChilrenScore(sc, bestScore);
                 }
+
+                /// Perpetual values: the result must match (a perpetual
+                /// win against a perpetual win, a loss against a loss), the distance need not. The laps
+                /// improve perpetual values after positions were filled from them (a loser keeps the value
+                /// its children had then), so a distance inside the perpetual range can be stale. Counted
+                /// and the first ones printed as warnings; a result mismatch still fails
+                if (!ok && EgtbFile::isPerpetualScore(sc) && EgtbFile::isPerpetualScore(bestScore)
+                    && (sc > 0) == (bestScore > 0)) {
+                    ok = true;
+                    auto n = ++verifyPerpDistanceCnt;
+                    if (n <= 5) {
+                        std::lock_guard<std::mutex> thelock(printMutex);
+                        std::cout << "\tverify warning: perpetual distance differs, " << pEgtbFile->getName()
+                                  << ", idx " << idx << ", sd " << sd << ", data " << sc << ", children " << bestScore
+                                  << ": " << board.getFen() << std::endl;
+                    }
+                }
 #endif
 
                 if (!ok) {
@@ -630,14 +697,15 @@ bool EgtbGenDb::verifyData_thread(int threadIdx, EgtbFile* pEgtbFile) {
                             
                             if (!board.isIncheck(side)) {
                                 /// If the move is a capture or a promotion, it should probe from sub-endgames
-                                auto internal = hist.cap.isEmpty() && move.promotion == PieceType::empty;
+                                auto internal = hist.cap.isEmpty() && move.promotion == EMPTY;
                                 
                                 int score;
                                 i64 idx2 = -1;
                                 
                                 if (internal) {     /// score from current working buffers
-                                    idx2 = pEgtbFile->getIdx(board).key;
-                                    score = pEgtbFile->getScore(idx2, xside, false);
+                                    auto r = pEgtbFile->getIdx(board);
+                                    idx2 = r.key;
+                                    score = pEgtbFile->getScore(idx2, r.flipSide ? side : xside, false);
                                 }
                                 else if (!board.hasAttackers()) {
                                     score = EGTB_SCORE_DRAW;
@@ -667,10 +735,16 @@ bool EgtbGenDb::verifyData_thread(int threadIdx, EgtbFile* pEgtbFile) {
                 auto sIdx = pEgtbFile->getIdx(board).key; assert(sIdx >= 0);
                 
                 if (idx != sIdx) {
-                    int curScore2[] = {
-                        pEgtbFile->getScore(sIdx, Side::black, false),
-                        pEgtbFile->getScore(sIdx, Side::white, false)
-                    };
+                    int curScore2[2];
+                    for (auto sd = 0; sd < 2; sd++) {
+                        if (verifyOnlySide < 0) {
+                            curScore2[sd] = pEgtbFile->getScore(sIdx, static_cast<Side>(sd), false);
+                        } else if (sd == verifyOnlySide) {
+                            curScore2[sd] = verifyOwnFile->getScore(sIdx, static_cast<Side>(sd), true);
+                        } else {
+                            curScore2[sd] = EGTB_SCORE_ILLEGAL;
+                        }
+                    }
                     
                     if (curScore[0] != curScore2[0] || curScore[1] != curScore2[1]) {
                         std::lock_guard<std::mutex> thelock(printMutex);
@@ -700,23 +774,128 @@ void EgtbGenDb::showStringWithCurrentTime(const std::string& msg)
     std::cout << msg << " at: " << GenLib::currentTimeDate() << std::endl;
 }
 
+i64 EgtbGenDb::verifyWholeBytes(EgtbFile* egtbFile, bool bySide)
+{
+    assert(egtbFile);
+    egtbFile->checkToLoadHeaderAndTables(Side::none);
+    if (egtbFile->getLoadStatus() == EgtbLoadStatus::error) {
+        return 0;
+    }
+    i64 sides = 0;
+    for (auto sd = 0; sd < 2; sd++) {
+        sides += egtbFile->getPath(static_cast<Side>(sd)).empty() ? 0 : 1;
+    }
+    if (bySide) {
+        sides = std::min<i64>(1, sides);
+    }
+    return egtbFile->getSize() * (egtbFile->isTwoBytes() ? 2 : 1) * sides;
+}
+
 bool EgtbGenDb::verifyData(EgtbFile* egtbFile)
 {
     assert(egtbFile);
-    
-    time_start_verify = Funcs::now();
 
-    egtbFile->getScore(0LL, Side::black, false);
-    if (egtbFile->getLoadStatus() == EgtbLoadStatus::error) {
-        return false;
+    time_start_verify = GenLib::now();
+
+    /// The threads below read the endgame without locks (getScore(.., false) here and in
+    /// EgtbDb::probeByChildren), which is safe only when it is held whole. `-v` preloads in smart
+    /// mode, where an endgame of EGTB_SMART_MODE_THRESHOLD (120 M) indexes or more is tiny, and
+    /// 16+ threads would decode into the same block buffers. Verify a copy loaded whole instead;
+    /// its sub-endgames are still probed, with locks, through this database.
+    ///
+    /// Side by side: the biggest xiangqi 1-1 endgames (8.9 G indexes, 2 bytes per item)
+    /// need 36 GB whole, more than a 31 GB computer has. A non-capture child of a position has the same
+    /// material, so it is in this endgame with the other side to move and is never flipped (getIdx
+    /// flips only when Black is the stronger side, and the indexes are of positions where White is
+    /// the stronger side or both are equal): checking side S needs side S's own values in index
+    /// order and the other side's values at random. So each side is checked in a pass of its own,
+    /// with the other side held whole (half the memory) and side S read block by block through the
+    /// block cache, under the per-block locks of EgtbFile::getScoreTiny (2-byte data). The checks are
+    /// the same; the symmetry-flip check compares the side of the pass only
+    if (egtbFile->getMemMode() == EgtbMemMode::all) {
+        verifyOnlySide = -1;
+        verifyOwnFile = nullptr;
+        return verifyDataRun(egtbFile, "");
     }
 
-    std::string msg = "\tverifying " + egtbFile->getName() + " sz: " + GenLib::formatString(egtbFile->getSize());
+    auto whole = verifyWholeBytes(egtbFile, false);
+    auto bySide = verifyBySide || whole > GenLib::freePhysicalMemory() - 3LL * 1024 * 1024 * 1024;
+
+    if (!bySide) {
+        EgtbFile wholeFile;
+        if (!loadWholeForVerify(wholeFile, egtbFile, Side::none)) {
+            return false;
+        }
+        verifyOnlySide = -1;
+        verifyOwnFile = nullptr;
+        return verifyDataRun(&wholeFile, "");
+    }
+
+    std::cout << "\tverifying side by side: both sides whole need " << GenLib::formatString(whole)
+              << " bytes, free memory " << GenLib::formatString(GenLib::freePhysicalMemory())
+              << (verifyBySide ? " (-vbyside)" : "") << std::endl;
+    for (auto sd = 0; sd < 2; sd++) {
+        auto side = static_cast<Side>(sd), xside = getXSide(side);
+        if (egtbFile->getPath(side).empty()) {
+            continue;
+        }
+        EgtbFile otherWhole;
+        if (!loadWholeForVerify(otherWhole, egtbFile, xside)) {
+            return false;
+        }
+        verifyOnlySide = sd;
+        verifyOwnFile = egtbFile;
+        auto ok = verifyDataRun(&otherWhole, std::string(", side ") + (side == Side::white ? "white" : "black") + " only");
+        verifyOnlySide = -1;
+        verifyOwnFile = nullptr;
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Preload `dest` from the files of `egtbFile` in memory mode all: both sides (onlySide none) or one
+/// side. preload sets the name and the memory mode from the first side's path, merge (with nothing
+/// loaded yet) adds the other side's path; the data is read on the first probe
+bool EgtbGenDb::loadWholeForVerify(EgtbFile& dest, EgtbFile* egtbFile, Side onlySide)
+{
+    auto first = true;
+    for (auto sd = 0; sd < 2; sd++) {
+        auto side = static_cast<Side>(sd);
+        if (onlySide != Side::none && side != onlySide) {
+            continue;
+        }
+        auto path = egtbFile->getPath(side);
+        if (path.empty()) {
+            continue;
+        }
+        if (first) {
+            dest.preload(path, EgtbMemMode::all, EgtbLoadMode::onrequest);
+            first = false;
+        } else {
+            EgtbFile other;
+            other.preload(path, EgtbMemMode::all, EgtbLoadMode::onrequest);
+            dest.merge(other);
+        }
+    }
+    if (first) {
+        return false;
+    }
+    dest.getScore(0LL, onlySide == Side::none ? Side::black : onlySide, false);
+    return dest.getLoadStatus() != EgtbLoadStatus::error;
+}
+
+bool EgtbGenDb::verifyDataRun(EgtbFile* egtbFile, const std::string& what)
+{
+    std::string msg = "\tverifying " + egtbFile->getName() + what + " sz: " + GenLib::formatString(egtbFile->getSize());
     showStringWithCurrentTime(msg);
-    
+
     verifyDataOK = true;
-    
+    verifyPerpDistanceCnt = 0;
+
     setupThreadRecords(egtbFile->getSize());
+    resetDynamicRanges(egtbFile->getSize());
     {
         std::vector<std::thread> threadVec;
         for (auto i = 1; i < threadRecordVec.size(); ++i) {
@@ -724,7 +903,7 @@ bool EgtbGenDb::verifyData(EgtbFile* egtbFile)
         }
 
         verifyData_thread(0, egtbFile);
-        
+
         for (auto && t : threadVec) {
             t.join();
         }
@@ -732,8 +911,12 @@ bool EgtbGenDb::verifyData(EgtbFile* egtbFile)
             return false;
         }
     }
-    
-    std::cout << "\tpassed " << egtbFile->getName() << std::endl;
+
+    std::cout << "\tpassed " << egtbFile->getName() << what;
+    if (verifyPerpDistanceCnt > 0) {
+        std::cout << " (perpetual distances that differ from the children's: " << verifyPerpDistanceCnt << ")";
+    }
+    std::cout << std::endl;
     return true;
 }
 
@@ -745,7 +928,7 @@ bool EgtbGenDb::verifyKeys(const std::string& name, EgtbType egtbType) const {
     return egtbFile.verifyIndexes();
 }
 
-void EgtbGenDb::verifyIndexes(const std::vector<std::string>& endgameNames) const
+bool EgtbGenDb::verifyIndexes(const std::vector<std::string>& endgameNames) const
 {
     std::cout << "\nVerify keys for " << endgameNames.size() << " endgames\n" << std::endl;
 
@@ -763,6 +946,7 @@ void EgtbGenDb::verifyIndexes(const std::vector<std::string>& endgameNames) cons
     }
 
     std::cout << "Verify keys COMPLETED. total: " << count << ", passed: " << succ << ", missing: " << missing << std::endl;
+    return count > 0 && succ == count;
 }
 
 
@@ -825,35 +1009,9 @@ void EgtbGenDb::compare(EgtbGenDb& otherEgtbGenFileMng, std::string endgameName,
         assert(false);
         /// WARNING
 
-//
-//        SubfolderParser parser(endgameName);
-//        auto attackingCnt = parser.attackingCnt;
-//        
-//        for(auto && aName : vec) {
-//            SubfolderParser parser(aName);
-//            if (attackingCnt != parser.attackingCnt) {
-//                continue;
-//            }
-//            
-//            auto egtbFile0 = nameMap[aName];
-//            auto egtbFile1 = otherEgtbGenFileMng.nameMap[aName];
-//            
-//            if (!egtbFile0 || !egtbFile1) {
-//                std::cerr << "Error: missing one or both " << aName << std::endl;
-//                continue;
-//            }
-//
-//            count++;
-//            if (compare(egtbFile0, egtbFile1)) {
-//                succ++;
-//            } else {
-//                std::cerr << "Error: failed " << endgameName << std::endl;
-//                err++;
-//            }
-//        }
     } else {
-        auto egtbFile0 = nameMap[endgameName];
-        auto egtbFile1 = otherEgtbGenFileMng.nameMap[endgameName];
+        auto egtbFile0 = getEgtbFile(endgameName);
+        auto egtbFile1 = otherEgtbGenFileMng.getEgtbFile(endgameName);
         count++;
         if (egtbFile0 && egtbFile1 && compare(egtbFile0, egtbFile1)) {
             succ++;

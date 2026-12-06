@@ -35,7 +35,7 @@ When generating, some sub-endgames may be probed. To get high speed, they load t
 
 We didn’t have the right size of RAM and sizes of endgames. Just from our experience, the generator can still work well with the sizes of two main buffers take about 90% of RAM.
 
-Each entry of the array is mapped to a chess position. Not all positions are valid since some have pieces that overlap with others because of the way we index them (we can use more complicated ways to avoid being overlapped but that requires much more computing/slowing down everything). Some positions are valid for one side but invalid for the other side since the side to move can capture the opposite King. For Xiangqi/Jeiqi a position may be invalid if two Kings can see each other.
+Each entry of the array is mapped to a chess position. Not all positions are valid since some have pieces that overlap with others because of the way we index them (we can use more complicated ways to avoid being overlapped but that requires much more computing/slowing down everything). Some positions are valid for one side but invalid for the other side since the side to move can capture the opposite King. For Xiangqi/Jieqi a position may be invalid if two Kings can see each other.
 
 
 Generate
@@ -110,6 +110,32 @@ Verify
 ======
 All scores on arrays should be verified. That function checks the consistency: the score of a given position should be consistent with the scores of its children. The algorithm works like a minimax with one ply only. The endgame is considered good and be saved only if it passes the verification step. If not, the generator will print error message and stop immediately.
 
+### Verifying saved files (`-v`), and side by side (`-vbyside`)
+
+`fegtbxq -n NAME -d FOLDER -v -core N` verifies endgames already on disk, with the same checks. The
+threads read the endgame without locks, so `-v` loads a copy of it **whole**: both sides, decoded, at
+1 or 2 bytes per item, i.e. 2-4 bytes per index. Its sub-endgames are probed as usual (held whole when
+the free memory allows, else block by block with locks).
+
+The biggest xiangqi 1-1 endgames (kraabbkraabb, kraabbknaabb, kraabbkcaabb: 8.9 G indexes, 2 bytes per
+item) need about 36 GB whole, more than the 31 GB of the computer that made them. So `-v` now verifies
+**side by side** when both sides whole do not fit the free memory (less 3 GB), or always with `-vbyside`:
+
+- A non-capture child has the same material as its parent, so it is in the same endgame with the other
+  side to move, and it is never flipped (`getIdx` flips only when Black is the stronger side; the
+  indexes are of positions with White the stronger side or both equal). Checking side S thus needs
+  side S's own values in index order and the **other** side's values at random.
+- One pass per side: the other side is loaded whole (half the memory: 18 GB for those three), side S
+  is read from the endgame as preloaded (tiny mode, block by block through the block cache, under the
+  per-block locks of `EgtbFile::getScoreTiny`). Give it a block cache, e.g. `-cache 4` (1 GB per side).
+- The checks are the same; the illegal-board and the symmetry-flip checks compare the side of the pass.
+  The log shows `verifying side by side: both sides whole need ... bytes, free memory ...`, then
+  `verifying NAME, side black only` / `passed NAME, side black only` and the same for White.
+- Tests: krakcabb (146 M) passes both ways with the same 5823 perpetual-distance warnings,
+  111 s whole vs 124 s side by side (4 cores, computer busy). Known-bad files:
+  kraabkcb and krabbkra fail at the same index and side both ways; kcabbkca fails both ways (whole at
+  an sd 1 index first, side by side at an sd 0 index first: a different thread order).
+
 
 Compress
 ========
@@ -124,3 +150,18 @@ The generator is multi-threading. Generation is a long and heavy process, requir
 The way the program divides tasks for threads is quite straightforward. Each thread will be given a small chunk of main arrays to work. Thus they don't get conflicts when writing and don't need mutex locks. However, they may get into conflicts when probing sub-endgames thus they need to mutex locks. Accessing values outside their index range also has some (small) chance of conflicts when they read values being updated. However, we think that these kinds of conflicts are quite small and almost not seen in practice (any wrong on generating will be detected by the verification step).
 
 
+Memory for sub-endgames
+=======================
+
+While generating, the sub-endgames (where captures and promotions lead) are probed all the time. Loading every one of
+them whole can empty the memory: chess `knkpp` probes 40 sub-endgames of 2.3 billion indexes in all (four of them
+322 million each, reached when a pawn promotes), 4-5 GB even at 1 byte per item. So the generator loads the data
+folder in `smart` mode: an endgame under ~126 million positions is loaded whole (fast, and that is most of them), a
+larger one is read block by block through a block cache shared by all endgames (`-cache GB`, default 0.0625).
+Big sub-endgames are also held whole when the free memory allows (`-subram GB`), so the threads can probe them
+without locks.
+
+With it, all 145 chess endgames of 3-5 men were generated on a Windows PC with a Ryzen 7 1700 (8 cores, 16
+threads) and **16 GB** of memory, with `fegtb -n 3 -d DATAFOLDER -g -core 14`, in about 35 hours; free memory
+stayed at 9.8-11.5 GB. The set is 7.6 GB on disk. `gen_all()` resumes a stopped run: it skips every endgame already
+on disk.

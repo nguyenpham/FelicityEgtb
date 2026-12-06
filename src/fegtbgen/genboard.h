@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -23,8 +22,7 @@
 #include <fstream>
 
 #include "defs.h"
-#include "../chess/chess.h"
-#include "../xq/xq.h"
+#include "fegtb/fegtb.h"
 
 
 namespace fegtb {
@@ -34,13 +32,15 @@ namespace fegtb {
         virtual ~GenBoard() {}
         
         /// Generate retro moves without captures and promotions
-        std::vector<bslib::MoveFull> gen_backward_quiet(bslib::Side attackerSide) const;
+        std::vector<banksia::MoveFull> gen_backward_quiet(banksia::Side attackerSide) const;
+        /// the same, into a vector the caller keeps (it is cleared first)
+        void gen_backward_quiet(std::vector<banksia::MoveFull>& moves, banksia::Side attackerSide) const;
         
-        bslib::FlipMode needSymmetryFlip() const;
+        banksia::FlipMode needSymmetryFlip() const;
         
 #ifdef _FELICITY_CHESS_
     private:
-        void genPawn_backward_quiet(std::vector<bslib::MoveFull>& moves, bslib::Side side, int pos) const;
+        void genPawn_backward_quiet(std::vector<banksia::MoveFull>& moves, banksia::Side side, int pos) const;
 #endif
 
         

@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -16,10 +15,10 @@
  */
 
 #include "egtbgendb.h"
-#include "../base/funcs.h"
+#include "base/comm.h"
 
 using namespace fegtb;
-using namespace bslib;
+using namespace banksia;
 
 
 int EgtbGenDb::gen_forward_probe(GenBoard& board, i64 idx, Side side, bool setupBoard) {
@@ -53,8 +52,12 @@ int EgtbGenDb::gen_forward_probe(GenBoard& board, i64 idx, Side side, bool setup
                     score = getScore(board, xside);
 
                     if (score == EGTB_SCORE_MISSING) {
+                        std::lock_guard<std::mutex> thelock(printMutex);
                         board.printOut("Error: missing sub endgames for probing the board:");
-                        exit(2);
+                        /// not exit() from a worker thread, see gen_backward_thread_init
+                        std::cout.flush();
+                        std::cerr.flush();
+                        std::_Exit(2);
                     }
                     assert(score != EGTB_SCORE_MISSING);
                 }
@@ -193,10 +196,6 @@ void EgtbGenDb::gen_forward(const std::string& folder) {
     
     /// Load temp files
     auto wLoop = 0, bLoop = 0;
-//    if (useTempFiles) {
-//        wLoop = egtbFile->readFromTmpFile(folder, Side::white);
-//        bLoop = egtbFile->readFromTmpFile(folder, Side::black);
-//    }
     
     if (wLoop > 0 && bLoop > 0) {
         ply = std::max(wLoop, bLoop);
@@ -206,7 +205,7 @@ void EgtbGenDb::gen_forward(const std::string& folder) {
         side = getXSide(side);
         
         if (egtbVerbose) {
-            std::cout << "\tLoaded temp file, start from ply: " << ply << ", sd: " << Funcs::side2String(side, false) << std::endl;
+            std::cout << "\tLoaded temp file, start from ply: " << ply << ", sd: " << side2String(side, false) << std::endl;
         }
     }
     
@@ -252,11 +251,7 @@ void EgtbGenDb::gen_forward(const std::string& folder) {
             int elapsed_secs = std::max(1, (int)(time(NULL) - startLoop));
             std::cout << "\tChanged: " << GenLib::formatString(callLoopChangeCnt) << ", elapsed: " << GenLib::formatPeriod(elapsed_secs) << " (" << elapsed_secs << " s), speed: " << GenLib::formatSpeed((int)(egtbFile->getSize() / elapsed_secs)) << std::endl;
         }
-        
-//        if (useTempFiles && ply > 0 && callLoopChangeCnt > 0) {
-//            egtbFile->writeTmpFile(folder, side, ply);
-//        }
-        
+
         if (callLoopChangeCnt == 0) {
             tryCnt--;
         } else {

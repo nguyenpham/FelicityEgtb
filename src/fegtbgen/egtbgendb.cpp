@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -16,35 +15,32 @@
  */
 
 #include "egtbgendb.h"
-#include "../base/funcs.h"
+#include "base/comm.h"
 
 using namespace fegtb;
-using namespace bslib;
+using namespace banksia;
 
 DataItemMode EgtbGenDb::dataItemMode = DataItemMode::two;
+int EgtbGenDb::codebookMode = 0;
 bool EgtbGenDb::twoBytes = false; // per item
 bool EgtbGenDb::useTempFiles = false;
 bool EgtbGenDb::useBackward = true;
 bool EgtbGenDb::verifyMode = true;
+i64 EgtbGenDb::perpNodeLimit = 0;
+bool EgtbGenDb::perpSkip = false;
+std::string EgtbGenDb::perpProbeFen;
+int EgtbGenDb::perpProbeLap = 1;
+i64 EgtbGenDb::perpProbeSeconds = 1800;
 i64 EgtbGenDb::maxEndgameSize = -1;
+i64 EgtbGenDb::subRamBytes = -1;
+bool EgtbGenDb::verifyBySide = false;
 
 #ifdef _FELICITY_CHESS_
 static const std::string pieceSorting = "0987654321";
 
-//static const std::set<std::string> knownTwoBytesEndgameSet {
-//    "kqpkq", "kqnkp", "kqbkp", "kqrkp", "kqqkp", "knnpk", "kbnpk", "kbbpk",
-//    "krnpk", "krbpk", "krrpk", "kqnpk", "kqbpk", "kqrpk", "kqqpk", "knkpp",
-//    "kbkpp", "krkpp", "kqkpp", "knpkp", "kbpkp", "krpkp", "kqpkp", "knppk",
-//    "kbppk", "krppk", "kqppk", "kppkp", "kpppk"
-//};
-
 #else
 
 static const std::string pieceSorting = "09218765430";
-
-//static const std::set<std::string> knownTwoBytesEndgameSet {
-//    "",
-//};
 
 #endif
 
@@ -62,8 +58,8 @@ bool NameRecord::parse(const std::string& _name)
     auto prevCh = '9';
     for(auto i = 0, sd = W; i < name.size(); i++) {
         char ch = name[i];
-        auto type = Funcs::charactorToPieceType(ch);
-        if (type == PieceType::empty) {
+        auto type = GenLib::charactorToPieceType(ch);
+        if (type == EMPTY) {
             std::cerr << "Error: don't know the charactor " << ch << " in name " << name << std::endl;
             return false;
         }
@@ -72,7 +68,7 @@ bool NameRecord::parse(const std::string& _name)
 
         auto c = pieceSorting[t];
 
-        if (type == PieceType::king) {
+        if (type == KING) {
             prevCh = c;
             if (i > 0) {
                 sd = B;
@@ -90,7 +86,7 @@ bool NameRecord::parse(const std::string& _name)
         prevCh = c;
 
 #ifdef _FELICITY_CHESS_
-        if (type == PieceType::pawn) {
+        if (type == static_cast<int>(PieceType::pawn)) {
             pawnCount[sd]++;
         }
         attackerSides[sd] += c;
@@ -103,6 +99,15 @@ bool NameRecord::parse(const std::string& _name)
     }
     
 #ifdef _FELICITY_CHESS_
+    /// EgtbKey::getKey and EgtbFile::setupBoard support up to 4 pieces of the same type for a side
+    for(auto sd = 0; sd < 2; sd++) {
+        for(auto t = QUEEN; t <= PAWN; t++) {
+            if (pieceCount[sd][t] > 4) {
+                return false;
+            }
+        }
+    }
+
     /// Check promotion exceed the limit
     if (name.size() > 6) {
         int promotionCnt[2] = { 0, 0 };
@@ -120,6 +125,32 @@ bool NameRecord::parse(const std::string& _name)
         
         if (promotionCnt[0] + pieceCount[0][PAWN] > 8 || promotionCnt[1] + pieceCount[1][PAWN] > 8) {
             return false;
+        }
+    }
+#endif
+
+#ifdef _FELICITY_XQ_
+    /// Index spaces for 3 Pawns exist only when they are the first attackers (EGTB_IDX_PPP_HALF),
+    /// 3 Pawns with other attackers (EGTB_IDX_PPP_FULL) and 4-5 Pawns are not supported yet
+    {
+        int otherAttackers[2] = { 0, 0 };
+        for(auto sd = 0; sd < 2; sd++) {
+            for(auto t = ROOK; t < PAWN; t++) {
+                otherAttackers[sd] += pieceCount[sd][t];
+            }
+        }
+        for(auto sd = 0; sd < 2; sd++) {
+            auto pawns = pieceCount[sd][PAWN];
+            if (pawns > 3) {
+                return false;
+            }
+            if (pawns == 3) {
+                /// the white side is written first in names
+                auto before = sd == W ? otherAttackers[W] : otherAttackers[W] + pieceCount[W][PAWN] + otherAttackers[B];
+                if (before > 0) {
+                    return false;
+                }
+            }
         }
     }
 #endif
@@ -145,8 +176,6 @@ bool NameRecord::isLimited() const
     /// Don't count endgames:
     /// - B has attackers
     /// - W has two attackers with a Rook
-//    return attackerCount[B] > 0 ||
-//            (attackerCount[W] > 1 && pieceCount[W][ROOK] > 0);
     return false;
 #endif
 }
@@ -247,7 +276,7 @@ std::string NameRecord::getSubfolder() const
 /// Gen a single endgame
 bool EgtbGenDb::gen_single(int egtbidx, const std::string& folder, const std::string& name, EgtbType egtbType, CompressMode compressMode)
 {
-    time_start = Funcs::now();
+    time_start = GenLib::now();
     
     /// Detect size of each item
     switch (EgtbGenDb::dataItemMode) {
@@ -260,14 +289,7 @@ bool EgtbGenDb::gen_single(int egtbidx, const std::string& folder, const std::st
             
         default:
         {
-//            NameRecord nameRecord(name);
-//            auto attackerCnt = nameRecord.attackerSides[0].size() + nameRecord.attackerSides[1].size();
             
-            //            EgtbGenDb::twoBytes = false;
-            //            if (attackerCnt > 4
-            //                || knownTwoBytesEndgameSet.find(name) != knownTwoBytesEndgameSet.end()) {
-            //                EgtbGenDb::twoBytes = true;
-            //            }
             break;
         }
     }
@@ -277,20 +299,39 @@ bool EgtbGenDb::gen_single(int egtbidx, const std::string& folder, const std::st
     egtbFile->create(name, egtbType);
     
     auto sz = egtbFile->getSize();
+
+    /// Codebook cells: -cb always, -nocb never; otherwise when the 2-byte items
+    /// (4 bytes per index for both sides, + 0.5 for the flags) do not fit the free memory
+    if (codebookMode > 0 || (codebookMode == 0 && egtbFile->isTwoBytes()
+                             && (long double)sz * 4.5 + 2.0 * 1024 * 1024 * 1024 > (long double)GenLib::freePhysicalMemory())) {
+        egtbFile->getHeader()->setProperty(egtbFile->getHeader()->getProperty() & ~EGTB_PROP_2BYTES);
+        egtbFile->codebookInit();
+        if (codebookMode == 0) {
+            std::cout << "\tcodebook cells: 2-byte items need " << GenLib::formatString((i64)(sz * 4.5))
+                      << " bytes, more than the free memory" << std::endl;
+        }
+    }
+
     auto bufsz = sz * 2;
     if (egtbFile->isTwoBytes()) bufsz += bufsz;
     if (useBackward) bufsz += sz / 2;
     
     startTimeString = GenLib::currentTimeDate();
-    //    std::cout << std::endl << egtbidx + 1 << ") Start generating " << name << ", " << GenLib::formatString(sz) << (egtbFile->isTwoBytes() ? ", 2 bytes/item" : "") << ", main mem sz: " << GenLib::formatString(bufsz) << ", " << startTimeString << std::endl;
     
     std::string msg = std::to_string(egtbidx + 1)
     + ") Start generating " + name
     + ", " + GenLib::formatString(sz)
-    + (egtbFile->isTwoBytes() ? ", 2 bytes/item" : "")
+    + (egtbFile->isTwoBytes() ? ", 2 bytes/item" : egtbFile->codebook ? ", codebook cells" : "")
     + ", main mem sz: " + GenLib::formatString(bufsz);
     showStringWithCurrentTime(msg);
-    
+
+    /// big sub-endgames whole, so the threads probe them without locks;
+    /// after removeAllProbedBuffers (end of the init loop) they are read again when probed next.
+    /// First let go of what the previous endgame of this session still holds (its sub-endgames,
+    /// loaded again by its perpetuation and verification), so the free memory is measured clean
+    removeAllProbedBuffers();
+    holdSubsWhole(name, bufsz);
+
     egtbFile->createBuffersForGenerating();
     assert(egtbFile->isValidHeader());
     
@@ -304,7 +345,7 @@ bool EgtbGenDb::gen_single(int egtbidx, const std::string& folder, const std::st
     
     auto r = gen_finish(folder, compressMode, verifyMode);
     if (r) {
-        auto elapsed = Funcs::now() - time_start;
+        auto elapsed = GenLib::now() - time_start;
 
         std::string msg = "\tGenerated successfully " + name + ", elapsed " + GenLib::formatPeriod(int(elapsed / 1000)) + ",";
         showStringWithCurrentTime(msg);
@@ -325,7 +366,7 @@ bool EgtbGenDb::gen_finish(const std::string& folder, CompressMode compressMode,
     egtbFile->getHeader()->addSide(Side::white);
     egtbFile->getHeader()->addSide(Side::black);
 
-    time_completed = Funcs::now();
+    time_completed = GenLib::now();
     elapsed_gen = time_completed - time_start;
     total_elapsed_gen += elapsed_gen;
     
@@ -338,24 +379,22 @@ bool EgtbGenDb::gen_finish(const std::string& folder, CompressMode compressMode,
     /// Verify
     elapsed_verify = 0;
     if (needVerify) {
-//        // WARNING
-//        changeOneThread();
         if (!verifyData(egtbFile)) {
             std::cerr << "Error: verify FAILED for " << egtbFile->getName() << std::endl;
             exit(1);
             return false;
         }
         
-        elapsed_verify = Funcs::now() - time_completed;
+        elapsed_verify = GenLib::now() - time_completed;
         total_elapsed_verify += elapsed_verify;
     }
     
 
-    /// WARNING
-    exit(-1);
-
-    
-    egtbFile->checkAndConvert2bytesTo1();
+    {
+        auto t0 = GenLib::now();
+        egtbFile->checkAndConvert2bytesTo1();
+        std::cout << "\t2-byte check/convert in " << (GenLib::now() - t0) / 1000.0 << " s" << std::endl;
+    }
 
     std::cout << "Total time, generating: " << GenLib::formatPeriod(int(total_elapsed_gen / 1000));
     
@@ -367,11 +406,30 @@ bool EgtbGenDb::gen_finish(const std::string& folder, CompressMode compressMode,
     std::cout << ", verifying: " << GenLib::formatPeriod(int(total_elapsed_verify / 1000)) << std::endl;
 
     std::cout << "\tSaving..." << std::endl;
+    auto t0 = GenLib::now();
     if (egtbFile->saveFile(folder, compressMode)) {
+        auto t1 = GenLib::now();
         egtbFile->createStatsFile();
+        if (egtbFile->codebook) {
+            /// From here on the endgame is a sub-endgame of the next ones, read again from its files when
+            /// its buffers are dropped (removeAllProbedBuffers): leave codebook mode, take the files' format
+            egtbFile->removeBuffers();
+            egtbFile->codebookFree();   /// the overflow table (CodebookCells.md)
+            egtbFile->codebook = false;
+            if (egtbFile->codebookOut2Bytes) {
+                egtbFile->getHeader()->addProperty(EGTB_PROP_2BYTES);
+            }
+        }
+        auto t2 = GenLib::now();
+        /// where the end of an endgame goes: compressing + writing, stats
+        std::cout << "\tsaved in " << (t1 - t0) / 1000.0 << " s, stats file in " << (t2 - t1) / 1000.0 << " s" << std::endl;
         writeLog();
 
-//        egtbFile->removeTmpFiles(folder);
+        /// The endgame is saved, so its working files are not needed any more. They are large
+        /// (all xiangqi endgames with one attacker leave 8.5 GB of *_tmp/*.tmt next to
+        /// 400 MB of data). They exist so an interrupted endgame can continue, which is why they
+        /// are removed only after a successful save.
+        egtbFile->removeTmpFiles(folder);
         egtbFile = nullptr; /// not delete it because it has been added to the system
         return true;
     }
@@ -423,22 +481,33 @@ void EgtbGenDb::writeLog()
 void EgtbGenDb::gen_finish_adjust_scores()
 {
     /// Clean and show some results
-    int maxDTM = 0;
-    i64 unset = 0;
-    
-    for (auto sd = 0; sd < 2; sd++) {
-        auto side = static_cast<Side>(sd);
-        for (i64 idx = 0; idx < egtbFile->getSize(); idx++) {
-            auto score = egtbFile->getScore(idx, side);
-            if (score == EGTB_SCORE_UNSET) {
-                unset++;
-                egtbFile->setBufScore(idx, EGTB_SCORE_DRAW, side);
+    std::atomic<int> maxDTM { 0 };
+    std::atomic<i64> unset { 0 };
 
-            } else {
-                maxDTM = std::max(maxDTM, EGTB_SCORE_MATE - abs(score));
+    /// each index on its own: all threads
+    parallelRanges(egtbFile->getSize(), [&](int, i64 fromIdx, i64 toIdx) {
+        int mx = 0;
+        i64 u = 0;
+        for (auto sd = 0; sd < 2; sd++) {
+            auto side = static_cast<Side>(sd);
+            for (i64 idx = fromIdx; idx < toIdx; idx++) {
+                auto score = egtbFile->getScore(idx, side, false); /// held whole: no lock needed
+                if (score == EGTB_SCORE_UNSET) {
+                    u++;
+                    egtbFile->setBufScore(idx, EGTB_SCORE_DRAW, side);
+
+                } else if (score != EGTB_SCORE_DRAW && abs(score) <= EGTB_SCORE_MATE
+#ifdef _FELICITY_XQ_
+                           && !EgtbFile::isPerpetualScore(score)
+#endif
+                           ) { /// ignore draws, illegal, perpetual...
+                    mx = std::max(mx, EGTB_SCORE_MATE - abs(score));
+                }
             }
         }
-    }
+        unset += u;
+        for (auto cur = maxDTM.load(); mx > cur && !maxDTM.compare_exchange_weak(cur, mx); ) {}
+    });
 
     if (egtbVerbose) {
         auto sz = egtbFile->getSize();
@@ -447,7 +516,8 @@ void EgtbGenDb::gen_finish_adjust_scores()
         
         std::cout << "Stats:\n" << egtbFile->createStatsString() << std::endl;
     }
-    egtbFile->getHeader()->setDtm_max(maxDTM);
+    /// the header field has only one byte
+    egtbFile->getHeader()->setDtm_max(std::min(maxDTM.load(), 255));
 }
 
 bool EgtbGenDb::gen_all(std::string folder, const std::string& name, EgtbType egtbType, CompressMode compressMode)
@@ -592,7 +662,7 @@ void EgtbGenDb::testEPD(const std::string& path)
     int sucCnt = 0, wrongCnt = 0;
     while (getline (file, line))
     {
-        auto vec = Funcs::splitString(line, ';');
+        auto vec = splitString(line, ';');
         if (vec.size() < 3 || vec[2].find("c1") == std::string::npos) {
             continue;
         }
@@ -616,12 +686,12 @@ void EgtbGenDb::testEPD(const std::string& path)
         auto name = GenLib::extractBetweenString(vec[1]); /// name of endgame
         auto scores = GenLib::extractBetweenString(vec[2]); /// scores=21,0 (white, black scores)
         
-        auto sss = Funcs::splitString(scores, '=');
+        auto sss = splitString(scores, '=');
         if (sss.size() != 2) {
             continue;
         }
         
-        sss = Funcs::splitString(sss[1], ',');
+        sss = splitString(sss[1], ',');
         if (sss.size() != 2) {
             continue;
         }
@@ -658,21 +728,11 @@ i64 EgtbGenDb::getFlipIdx(EgtbGenThreadRecord& rcd, i64 idx) const
     assert(egtbFile);
     auto flip = rcd.board->needSymmetryFlip();
     
-//    auto d = idx == 2198 || idx == 51806;
-//    if (d) {
-////        rcd.board->printOut("getFlipIdx = " + std::to_string(idx));
-//    }
     if (flip != FlipMode::none) {
         rcd.board2->clone(rcd.board);
         rcd.board2->flip(flip);
         assert(rcd.board2->isValid());
         auto sIdx = egtbFile->getIdx(*rcd.board2).key; assert(sIdx >= 0);
-        
-//        if (d) {
-////            rcd.board2->printOut("getFlipIdx sIdx = " + std::to_string(sIdx));
-////            assert(sIdx != idx && (sIdx == 150693 || sIdx == 200301));
-//            assert(sIdx != idx && (sIdx == 2198 || sIdx == 51806));
-//        }
 
         if (idx != sIdx) {
             return sIdx;

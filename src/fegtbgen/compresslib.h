@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -18,8 +17,11 @@
 #ifndef CompressLib_hpp
 #define CompressLib_hpp
 
+#include <functional>
+#include <vector>
+#include <string>
 #include "defs.h"
-#include "../fegtb/fegtb.h"
+#include "fegtb/fegtb.h"
 
 namespace fegtb {
 
@@ -35,6 +37,11 @@ public:
     }
 
     static i64 compressAllBlocks(int blocksize, u8* blocktable, char *dest, const char *src, i64 slen);
+    /// The same blocks and block table as compressAllBlocks, but the source bytes come from fill(offset, dst, len)
+    /// block by block and each block's output is kept in blocks[i]: no buffer of the whole source or output
+    /// (codebook saving, EgtbGenFile::saveFileCodebook)
+    static i64 compressAllBlocksFn(int blocksize, u8* blocktable, std::vector<std::string>& blocks, i64 slen,
+                                   const std::function<void(i64, char*, int)>& fill);
 
 
     static i64 decompressAllBlocks(int blocksize, int blocknum, u8* blocktable, char *dest, i64 uncompressedlen, const char *src, i64 slen);

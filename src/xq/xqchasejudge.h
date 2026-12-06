@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -27,7 +26,7 @@
 
 #ifdef _FELICITY_XQ_
 
-namespace bslib {
+namespace banksia {
 
 
 #define DRAW_LEN            (60*2)
@@ -64,7 +63,6 @@ private:
 
     std::string toString() const;
 
-private:
     Result ruleRepetition(const XqBoard& board, XqBoard& tmpBoard, int repeatLen);
     Result ruleRepetition2(const XqBoard& board, int repeatLen);
 
@@ -75,7 +73,7 @@ public:
 };
 
 
-} // bslib
+} // namespace banksia
 
 #endif // _FELICITY_XQ_
 

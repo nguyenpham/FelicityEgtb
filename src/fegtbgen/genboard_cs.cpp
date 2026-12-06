@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -16,19 +15,26 @@
  */
 
 #include "egtbgendb.h"
-#include "../base/funcs.h"
+#include "base/comm.h"
 #include "genboard.h"
 
 
 #ifdef _FELICITY_CHESS_
 
 using namespace fegtb;
-using namespace bslib;
+using namespace banksia;
 
 /// Generate retro moves without captures and promotions
 std::vector<MoveFull> GenBoard::gen_backward_quiet(Side side) const
 {
     std::vector<MoveFull> moves;
+    gen_backward_quiet(moves, side);
+    return moves;
+}
+
+void GenBoard::gen_backward_quiet(std::vector<MoveFull>& moves, Side side) const
+{
+    moves.clear();
 
     const int* pl = pieceList[static_cast<int>(side)];
 
@@ -84,14 +90,8 @@ std::vector<MoveFull> GenBoard::gen_backward_quiet(Side side) const
         }
     }
     
-    /// remove all captures
-    std::vector<MoveFull> moves2;
-    for (auto && move : moves) {
-        if (isEmpty(move.dest)) {
-            moves2.push_back(move);
-        }
-    }
-    return moves2;
+    /// remove all captures, in place (same order as before)
+    std::erase_if(moves, [this](const MoveFull& move) { return !isEmpty(move.dest); });
 }
 
 void GenBoard::genPawn_backward_quiet(std::vector<MoveFull>& moves, Side side, int pos) const
@@ -116,10 +116,28 @@ void GenBoard::genPawn_backward_quiet(std::vector<MoveFull>& moves, Side side, i
 }
 
 /// flip if white King is on one of two main diagonal lines
+/// A position whose white King is on a diagonal has a second index (the King table of pawnless
+/// endgames, EGTB_IDX_KK_8, keeps both halves of the diagonal), so the generator writes the score
+/// to both. With Pawns the board has no diagonal symmetry and the King table is EGTB_IDX_KK_2
+/// (files a-d, no duplicates): flipping would put Pawns on files and write scores into other,
+/// even illegal, positions (kpk could not be generated).
 FlipMode GenBoard::needSymmetryFlip() const
 {
     auto pos0 = pieceList[W][0], r0 = ROW(pos0), c0 = COL(pos0);
-    return r0 != c0 && r0 != 7 - c0 ? FlipMode::none : FlipMode::flipVH;
+    if (r0 != c0 && r0 != 7 - c0) {
+        return FlipMode::none;
+    }
+
+    /// Pawns are only in the Pawn slots (8-15), which are filled from slot 8 on; extra Queens,
+    /// Rooks... (kqqk) use them too, so check the piece types
+    for (auto sd = 0; sd < 2; sd++) {
+        for (auto i = 8; i < 16 && pieceList[sd][i] >= 0; i++) {
+            if (pieces[pieceList[sd][i]].type == PAWN) {
+                return FlipMode::none;
+            }
+        }
+    }
+    return FlipMode::flipVH;
 }
 
 #endif /// _FELICITY_CHESS_

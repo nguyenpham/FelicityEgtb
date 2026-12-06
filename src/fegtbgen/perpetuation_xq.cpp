@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -16,7 +15,8 @@
  */
 
 #include "egtbgendb.h"
-#include "../base/funcs.h"
+#include <limits>
+#include "base/comm.h"
 #include "genboard.h"
 
 #ifdef _DEBUG_PRINT_
@@ -26,7 +26,7 @@ extern bool debug_print;
 #ifdef _FELICITY_XQ_
 
 using namespace fegtb;
-using namespace bslib;
+using namespace banksia;
 
 extern bool check2Flip;
 static i64 debugIdx = 768389; // 588400; //-10;
@@ -37,6 +37,22 @@ static i64 debugCnt = 0;
 std::string toResultString(const Result& result);
 
 
+/// A probe of a sub-endgame that returns EGTB_SCORE_MISSING although the file exists is a failed
+/// block allocation (EgtbFile::readBuf: malloc) when the system runs out of virtual memory (commit limit):
+/// krabbkcabb died after 23.6 h in lap 3 with "missing endagme for probing" (exit -1) just as Windows logged
+/// "low virtual memory" (event 2004). Try again for up to 10 minutes before giving up, so a short shortage
+/// (another program's peak) does not throw a whole endgame away.
+template <class F>
+static int scoreRetryMissing(F probe)
+{
+    auto score = probe();
+    for (int i = 0; i < 20 && score == EGTB_SCORE_MISSING; i++) {
+        std::this_thread::sleep_for(std::chrono::seconds(30));
+        score = probe();
+    }
+    return score;
+}
+
 void EgtbGenDb::printChaseStats()
 {
     std::cout << "\tchase_atk_cnt: " << chase_atk_cnt
@@ -46,9 +62,6 @@ void EgtbGenDb::printChaseStats()
 
 void EgtbGenDb::showData(const std::string& msg)
 {
-//    showData(msg, 27263, Side::black, false);
-//    showData(msg, 24833, Side::white, false);
-//    showData(msg, 27246, Side::black, false);
 }
 
 void EgtbGenDb::perpetuation_process()
@@ -69,45 +82,71 @@ void EgtbGenDb::perpetuation_process()
     
     showStringWithCurrentTime("\tperpetuation process");
     
-    time_perpetuation = Funcs::now();
+    time_perpetuation = GenLib::now();
     
 #ifdef _DEBUG_PRINT_
     debug_print = false;
 #endif
 
     egtbFile->clearFlagBuffer();
-    
-//    showData("Before perpetuation_detect", debugIdx, debugSide, true);
 
     for (auto lap = 0; ; lap++) {
+        perpLap = lap;
+        if (!perpProbeFen.empty() && lap == perpProbeLap) {
+            perpetuation_probe_one(); /// exits
+        }
+        EgtbGenFile::traceStage = "lap " + std::to_string(lap) + " detect";
+        /// perpcheck.h, 13: what the check-search caches of all threads may use together in this lap: those
+        /// alive now (kept from the last lap) + the free memory - a margin, unless -perpcachetotalmb set it
+        PerpCheckCache::Threads = std::max<int>(1, static_cast<int>(threadRecordVec.size()));
+        if (!PerpCheckCache::TotalLimitByHand) {
+            auto free = GenLib::freePhysicalMemory();
+            PerpCheckCache::TotalLimit = free > 0
+                ? std::max<i64>(i64(1) << 30, PerpCheckCache::TotalBytes.load() + free - PerpCheckCache::TotalMargin)
+                : 0;   /// unknown: only the per-start bound
+        }
+        if (lap == 0 && PerpCheckCache::TotalLimit > 0) {
+            std::cout << "\tperpetuation: check-search caches of all threads up to " << (PerpCheckCache::TotalLimit >> 20)
+                      << " MB (" << (PerpCheckCache::fairShare() >> 20) << " MB per thread when that is reached)" << std::endl;
+        }
         auto changes = perpetuation_detect();
         std::cout << "\tperpetuation_process, lap = " << lap << ", changes = " << changes << std::endl;
-        if (changes == 0) {
+        /// lap 0 always propagates: its init gives the positions whose best capture leads into a
+        /// sub-endgame with a perpetual value their values. They were reset to UNSET after the backward
+        /// generation (gen_fillCapturesAfterGenerating), so an endgame without a loop of its own (kcaknbb)
+        /// would keep them UNSET and they would become draws.
+        if (changes == 0 && lap > 0) {
             break;
         }
-        
+
 #ifdef _DEBUG_PRINT_
         printChaseStats();
 #endif
         showData("Before propaganda", debugIdx, debugSide, false);
         
-//        perpetuation_propaganda0();
         perpetuation_propaganda(lap);
     }
     
+    perpetuation_resolve_caps();
+    perpetuation_repair();
+
     {
-        /// All done, get some stats
-        i64 check_win = 0, check_lose = 0, chase_win = 0, chase_lose = 0;
-        for (auto idx = 0; idx < egtbFile->getSize(); idx++) {
-            for (auto sd = 0; sd < 2; sd++) {
-                auto score = egtbFile->getBufScore(idx, static_cast<Side>(sd));
-                
-                if (score == EGTB_SCORE_PERPETUAL_CHECK) check_win++;
-                else if (score == -EGTB_SCORE_PERPETUAL_CHECK) check_lose++;
-                if (score == EGTB_SCORE_PERPETUAL_CHASE) chase_win++;
-                else if (score == -EGTB_SCORE_PERPETUAL_CHASE) chase_lose++;
+        /// All done, get some stats, by all threads; the index is 64-bit, past 2^31 indexes
+        std::atomic<i64> check_win { 0 }, check_lose { 0 }, chase_win { 0 }, chase_lose { 0 };
+        parallelRanges(egtbFile->getSize(), [&](int, i64 fromIdx, i64 toIdx) {
+            i64 cw = 0, cl = 0, hw = 0, hl = 0;
+            for (auto idx = fromIdx; idx < toIdx; idx++) {
+                for (auto sd = 0; sd < 2; sd++) {
+                    auto score = egtbFile->getBufScore(idx, static_cast<Side>(sd));
+
+                    if (score == EGTB_SCORE_PERPETUAL_CHECK) cw++;
+                    else if (score == -EGTB_SCORE_PERPETUAL_CHECK) cl++;
+                    if (score == EGTB_SCORE_PERPETUAL_CHASE) hw++;
+                    else if (score == -EGTB_SCORE_PERPETUAL_CHASE) hl++;
+                }
             }
-        }
+            check_win += cw; check_lose += cl; chase_win += hw; chase_lose += hl;
+        });
         
         if (egtbVerbose) {
             std::cout << "\tperpetuation_process DONE. #check "
@@ -124,13 +163,422 @@ void EgtbGenDb::perpetuation_process()
         }
         
     }
-    elapsed_perpetuation = Funcs::now() - time_perpetuation;
+    EgtbGenFile::traceStage = "after the perpetuation";
+    elapsed_perpetuation = GenLib::now() - time_perpetuation;
     total_elapsed_perpetuation += elapsed_perpetuation;
     
     if (egtbVerbose) {
         std::cout << "\tcompleted perpetuation process " << egtbFile->getName() << ", elapse: " << GenLib::formatPeriod(int(elapsed_perpetuation / 1000))
         << std::endl;
     }
+}
+
+/// After the last lap: the positions that still carry a capture
+/// mark. The propagation init gives an UNSET position whose best capture leads to a perpetual value a
+/// provisional value (that capture's) and the mark; the propagation replaces it when all children are known.
+/// When some quiet child stays UNSET (it becomes a draw at the end), the provisional value stays.
+/// Here each one gets the value of all its children, an UNSET child counting as the draw it becomes;
+/// repeated until nothing changes (a marked child can change too).
+void EgtbGenDb::perpetuation_resolve_caps()
+{
+    std::vector<std::pair<i64, int>> caps;
+    for (i64 idx = 0; idx < egtbFile->getSize(); idx++) {
+        for (auto sd = 0; sd < 2; sd++) {
+            if (egtbFile->flag_is_cap(idx, static_cast<Side>(sd))) {
+                caps.push_back(std::make_pair(idx, sd));
+            }
+        }
+    }
+    if (caps.empty()) {
+        return;
+    }
+    auto& rcd = threadRecordVec.at(0);
+    rcd.createBoards();
+    i64 changed = 0, passes = 0;
+    for (auto again = true; again && passes < 1000; passes++) {
+        again = false;
+        for (auto && p : caps) {
+            auto idx = p.first;
+            auto side = static_cast<Side>(p.second), xside = getXSide(side);
+            auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok); (void)ok;
+            rcd.board->_setFenComplete();
+
+            auto bestScore = EGTB_SCORE_UNSET;
+            Hist hist;
+            for (auto && move : rcd.board->gen(side)) {
+                rcd.board->make(move, hist);
+                if (!rcd.board->isIncheck(side)) {
+                    int score;
+                    if (hist.cap.isEmpty()) {
+                        score = egtbFile->getBufScore(egtbFile->getIdx(*rcd.board).key, xside);
+                    } else if (rcd.board->hasAttackers()) {
+                        score = getScore(*rcd.board, xside);
+                    } else {
+                        score = EGTB_SCORE_DRAW;
+                    }
+                    if (score == EGTB_SCORE_UNSET) {
+                        score = EGTB_SCORE_DRAW;   /// it becomes a draw (gen_finish_adjust_scores)
+                    }
+                    EgtbFile::pickBestFromRivalScore(bestScore, score);   /// rule 120: too long -> draw
+                }
+                rcd.board->takeBack(hist);
+            }
+            if (bestScore == EGTB_SCORE_UNSET) {
+                continue;   /// no legal move: cannot happen for a marked position (it has a capture)
+            }
+            if (egtbFile->getBufScore(idx, side) != bestScore) {
+                setBufScore(rcd, idx, bestScore, side);
+                changed++;
+                again = true;
+            }
+        }
+    }
+    for (auto && p : caps) {
+        auto side = static_cast<Side>(p.second);
+        egtbFile->flag_clear_cap(p.first, side);
+    }
+    std::cout << "	perpetuation: " << caps.size() << " capture-marked positions resolved, " << changed
+              << " values changed, " << passes << " passes" << std::endl;
+}
+
+/// The value of (idx, side) by its children, as the verifier counts it (EgtbDb::probeByChildren with
+/// the 60-move rule), except that an UNSET child counts as the draw it becomes (gen_finish_adjust_scores).
+/// UNSET when the position has no legal move
+int EgtbGenDb::perpetuation_children_value(GenBoard& board, i64 idx, Side side)
+{
+    auto xside = getXSide(side);
+    auto ok = egtbFile->setupBoard(board, idx, FlipMode::none, Side::white); assert(ok); (void)ok;
+    board._setFenComplete();
+    auto bestScore = EGTB_SCORE_UNSET;
+    Hist hist;
+    for (auto && move : board.gen(side)) {
+        board.make(move, hist);
+        if (!board.isIncheck(side)) {
+            int score;
+            if (hist.cap.isEmpty()) {
+                score = egtbFile->getBufScore(egtbFile->getIdx(board).key, xside);
+            } else if (board.hasAttackers()) {
+                score = scoreRetryMissing([&]() { return getScore(board, xside); });
+            } else {
+                score = EGTB_SCORE_DRAW;
+            }
+            if (score == EGTB_SCORE_UNSET) {
+                score = EGTB_SCORE_DRAW;
+            }
+            EgtbFile::pickBestFromRivalScore(bestScore, score);
+        }
+        board.takeBack(hist);
+    }
+    return bestScore;
+}
+
+/// After the caps are resolved: values that no longer agree with their children.
+/// Found by kraakcaabb (verification failed at idx 31770824 White: data 8185, children 0). Lap 0's
+/// propagation (ply 1, phase 1) gave White 8185 from a Black child that then held a capture mark's
+/// provisional value (-8186: Black's best capture). Such a value is only a lower bound for Black (a quiet
+/// move may do better), and perpetuation_resolve_caps later gave that child its real value, a draw. The
+/// propagation only ever raises a winner's value and resolve_caps re-evaluates only the marked positions,
+/// so nothing went back to the parent, and the verifier failed on it.
+/// Here, the same rule as the verifier: a position whose value is a "toward" perpetual value (not an exact
+/// cycle value 8198/8199, not a mate value) or a draw/UNSET, and that does not match its children's value
+/// (EgtbFile::matchChilrenScore; a perpetual distance with the same result is accepted, as the verifier
+/// does), gets its children's value; then its parents are looked at again, until nothing changes. The
+/// seeds: every "toward" value, and the parents of every perpetual loss (a parent that should win from it).
+/// A table that passes the verifier has no such position, so its bytes do not change
+void EgtbGenDb::perpetuation_repair()
+{
+    EgtbGenFile::traceStage = "perpetuation repair";
+    auto fixable = [](int score) {
+        return score == EGTB_SCORE_UNSET || score == EGTB_SCORE_DRAW || EgtbFile::isPerpetualForwardScore(score);
+    };
+    auto consistent = [](int score, int childrenScore) {
+        if (childrenScore == EGTB_SCORE_UNSET) {
+            return true;  /// no legal move: not this pass's business
+        }
+        if (score == EGTB_SCORE_UNSET) {
+            score = EGTB_SCORE_DRAW;
+        }
+        if (EgtbFile::matchChilrenScore(score, childrenScore)) {
+            return true;
+        }
+        return EgtbFile::isPerpetualScore(score) && EgtbFile::isPerpetualScore(childrenScore)
+            && (score > 0) == (childrenScore > 0);
+    };
+
+    for (auto && r : threadRecordVec) {
+        r.createBoards();
+    }
+
+    /// seeds, by all threads (reading only)
+    std::mutex seedMutex;
+    std::vector<i64> seeds;   /// idx * 2 + side
+    parallelRanges(egtbFile->getSize(), [&](int threadIdx, i64 fromIdx, i64 toIdx) {
+        auto& rcd = threadRecordVec.at(threadIdx);
+        std::vector<i64> local;
+        Hist hist;
+        for (auto idx = fromIdx; idx < toIdx; idx++) {
+            for (auto sd = 0; sd < 2; sd++) {
+                auto score = egtbFile->getBufScore(idx, static_cast<Side>(sd));
+                if (!EgtbFile::isPerpetualScore(score)) {
+                    continue;
+                }
+                auto side = static_cast<Side>(sd), xside = getXSide(side);
+                if (EgtbFile::isPerpetualForwardScore(score)
+                    && !consistent(score, perpetuation_children_value(*rcd.board2, idx, side))) {
+                    local.push_back(idx * 2 + sd);
+                }
+                if (score > 0) {
+                    continue;
+                }
+                /// a perpetual loss for side: its parents (xside to move) should be at least that win
+                auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok); (void)ok;
+                rcd.board->_setFenComplete();
+                for (auto && move : rcd.board->gen_backward_quiet(xside)) {
+                    rcd.board->make(move, hist);
+                    if (!rcd.board->isIncheck(side)) {
+                        auto rIdx = egtbFile->getIdx(*rcd.board).key;
+                        if (rIdx >= 0) {
+                            auto rScore = egtbFile->getBufScore(rIdx, xside);
+                            if (rScore != EGTB_SCORE_ILLEGAL && fixable(rScore)
+                                && !consistent(rScore, perpetuation_children_value(*rcd.board2, rIdx, xside))) {
+                                local.push_back(rIdx * 2 + static_cast<int>(xside));
+                            }
+                        }
+                    }
+                    rcd.board->takeBack(hist);
+                }
+            }
+        }
+        if (!local.empty()) {
+            std::lock_guard<std::mutex> thelock(seedMutex);
+            seeds.insert(seeds.end(), local.begin(), local.end());
+        }
+    });
+
+    if (seeds.empty()) {
+        return;
+    }
+
+    /// the work list, one thread (few positions)
+    auto& rcd = threadRecordVec.at(0);
+    std::vector<i64> work(seeds.begin(), seeds.end());
+    i64 changed = 0, unfixable = 0, steps = 0;
+    Hist hist;
+    while (!work.empty() && steps < (i64(1) << 32)) {
+        steps++;
+        auto key = work.back();
+        work.pop_back();
+        auto idx = key >> 1;
+        auto side = static_cast<Side>(key & 1), xside = getXSide(side);
+        auto score = egtbFile->getBufScore(idx, side);
+        if (score == EGTB_SCORE_ILLEGAL || !fixable(score)) {
+            continue;
+        }
+        auto best = perpetuation_children_value(*rcd.board2, idx, side);
+        if (consistent(score, best)) {
+            continue;
+        }
+        if (best != EGTB_SCORE_DRAW && !EgtbFile::isPerpetualScore(best)) {
+            /// a mate value by the children for a draw / perpetual position: not made by the perpetuation
+            if (++unfixable <= 5) {
+                std::lock_guard<std::mutex> thelock(printMutex);
+                std::cout << "\tperpetuation repair: not changed, idx " << idx << ", side " << (int)side
+                          << ", value " << score << ", children " << best << std::endl;
+            }
+            continue;
+        }
+        if (changed < 5) {
+            std::lock_guard<std::mutex> thelock(printMutex);
+            std::cout << "\tperpetuation repair: idx " << idx << ", side " << (int)side << ": " << score << " -> " << best << std::endl;
+        }
+        /// (PerpetualCheckSearch.md 8.9) rcd.board must hold THIS position before setBufScore(rcd, ...):
+        /// it also writes the left-right mirror, found by getFlipIdx() from rcd.board. Before, the board still
+        /// held the previous work item's position, so the value went into the mirror of THAT position (kraknn:
+        /// White's 9973 at idx 3932339 overwritten with another position's 0; krknna the same way)
+        auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok); (void)ok;
+        rcd.board->_setFenComplete();
+        setBufScore(rcd, idx, best, side);
+        changed++;
+
+        /// its parents may depend on it
+        for (auto && move : rcd.board->gen_backward_quiet(xside)) {
+            rcd.board->make(move, hist);
+            if (!rcd.board->isIncheck(side)) {
+                auto rIdx = egtbFile->getIdx(*rcd.board).key;
+                if (rIdx >= 0) {
+                    work.push_back(rIdx * 2 + static_cast<int>(xside));
+                }
+            }
+            rcd.board->takeBack(hist);
+        }
+    }
+    std::cout << "\tperpetuation repair: " << seeds.size() << " positions did not match their children, "
+              << changed << " values changed, " << unfixable << " left (mate values), " << steps << " steps" << std::endl;
+}
+
+/// -perplimit: called on entry of each of the four search functions
+/// depth = the positions on the current path (1 at the start)
+void EgtbGenDb::perpetuation_count(EgtbGenThreadRecord& rcd, int depth)
+{
+    if (perpNodeLimit <= 0) {
+        return;
+    }
+    if (perpProbeRunning) {
+        /// -perpfen: no limit; nodes per depth, a report every 2^26 nodes, stop at the time limit
+        ++rcd.perpNodes;
+        if (depth >= (int)rcd.perpDepthNodes.size()) {
+            rcd.perpDepthNodes.resize(depth + 1, 0);
+        }
+        rcd.perpDepthNodes[depth]++;
+        if (depth > rcd.perpDepthMax) {
+            rcd.perpDepthMax = depth;
+        }
+        if ((rcd.perpNodes & ((1LL << 26) - 1)) == 0) {
+            perpetuation_probe_print(rcd, "progress");
+            if (GenLib::now() - perpProbeTime0 >= perpProbeSeconds * 1000) {
+                perpetuation_probe_print(rcd, "TIME OUT, the search has not ended");
+                std::cout.flush();
+                std::_Exit(4);
+            }
+        }
+        return;
+    }
+    if (++rcd.perpNodes > perpNodeLimit) {
+        if (perpSkip && (rcd.perpCheckSearching || rcd.perpChaseSearching)) {
+            rcd.perpSkipNow = true;   /// the fast check search / the chase search unwinds and leaves this start out
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> thelock(printMutex);
+            std::cout << "PERPETUATION EXPLOSION: " << egtbFile->getName() << ", lap " << perpLap
+                      << ", a start passed " << perpNodeLimit << " nodes: " << rcd.perpStartFen
+                      << ", after " << (GenLib::now() - time_perpetuation) / 1000 << " s" << std::endl;
+        }
+        std::cout.flush();
+        std::cerr.flush();
+        std::_Exit(3); /// other threads are still searching: no clean shutdown, nothing is written
+    }
+}
+
+void EgtbGenDb::perpetuation_start(EgtbGenThreadRecord& rcd, Side side)
+{
+    if (perpNodeLimit > 0) {
+        rcd.perpNodes = 0;
+        rcd.perpStartFen = rcd.board->getFen();
+        /// name the side the search starts with. setupBoard places the pieces but does not set
+        /// board.side, so the FEN's side letter would be whatever the board had before
+        auto p = rcd.perpStartFen.find(" w ");
+        if (p == std::string::npos) {
+            p = rcd.perpStartFen.find(" b ");
+        }
+        if (p != std::string::npos) {
+            rcd.perpStartFen[p + 1] = side == Side::black ? 'b' : 'w';
+        }
+    }
+}
+
+void EgtbGenDb::perpetuation_end(EgtbGenThreadRecord& rcd)
+{
+    if (perpNodeLimit > 0) {
+        rcd.perpStarts++;
+        rcd.perpNodesTotal += rcd.perpNodes;
+        if (rcd.perpNodes > rcd.perpNodesMax) {
+            rcd.perpNodesMax = rcd.perpNodes;
+            rcd.perpMaxFen = rcd.perpStartFen;
+        }
+    }
+}
+
+void EgtbGenDb::perpetuation_probe_print(EgtbGenThreadRecord& rcd, const std::string& msg)
+{
+    auto ms = GenLib::now() - perpProbeTime0;
+    std::lock_guard<std::mutex> thelock(printMutex);
+    std::cout << "PERPFEN " << msg << ": nodes " << rcd.perpNodes << ", " << ms / 1000 << " s, "
+              << (ms > 0 ? rcd.perpNodes / ms * 1000 : 0) << " nodes/s, deepest " << rcd.perpDepthMax
+              << ", nodes per depth:";
+    for (size_t d = 1; d < rcd.perpDepthNodes.size(); d++) {
+        std::cout << " " << d << ":" << rcd.perpDepthNodes[d];
+    }
+    if (rcd.perpCheck && perpCheckMode != PERPCHECK_OLD) {
+        auto& c = *rcd.perpCheck;
+        std::cout << " | fast: pass " << c.pass << ", line positions logged " << c.log.size() << ", pass-2 shortcuts " << c.shortcuts << ", first-proof starts " << c.s2bStarts << ", never succeed " << c.refineOut << ", positions " << c.built << ", memo stores " << c.memoStores << ", hits " << c.memoHits << ", success memo stores " << c.smemoStores << ", hits " << c.smemoHits
+                  << ", memos " << c.memos.size() << ", deps " << c.deps.size() << ", resets " << c.memoResets
+                  << ", attractor " << (c.attractorDone ? "states " + std::to_string(c.attrStates) + " in " + std::to_string(c.attrIn) : std::string("not made"))
+                  << ", cuts " << c.attrCuts << ", depth cuts " << c.depthCuts << ", unseen " << c.attrUnseen
+                  << ", handed back " << c.fallbacks << (c.fallback ? " (this start: " + c.fallbackWhy + ")" : std::string());
+    }
+    std::cout << std::endl;
+}
+
+/// -perpfen: search one start of lap perpProbeLap the way perpetuation_thread_detect_checkchase
+/// would (check search if the other side is ILLEGAL, i.e. the side to move is in check; then the chase
+/// search), on the table as it is at the start of that lap, single-threaded, then exit (writing nothing)
+void EgtbGenDb::perpetuation_probe_one()
+{
+    auto& rcd = threadRecordVec.at(0);
+    rcd.createBoards();
+
+    rcd.board->setFen(perpProbeFen);
+    auto side = rcd.board->side;
+    auto idx = egtbFile->getIdx(*rcd.board).key;
+    if (idx < 0 || (side != Side::white && side != Side::black)) {
+        std::cout << "PERPFEN error: cannot index the FEN (or no side to move): " << perpProbeFen << std::endl;
+        std::_Exit(5);
+    }
+    /// the board the generator searches from: set up from the index, as in the lap
+    auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok);
+    rcd.board->_setFenComplete();
+
+    int scores[2] = { egtbFile->getBufScore(idx, Side::black), egtbFile->getBufScore(idx, Side::white) };
+    bool caps[2] = { egtbFile->flag_is_cap(idx, Side::black), egtbFile->flag_is_cap(idx, Side::white) };
+    auto sd = static_cast<int>(side);
+    if (scores[sd] == EGTB_SCORE_ILLEGAL && scores[1 - sd] != EGTB_SCORE_ILLEGAL) {
+        side = getXSide(side);
+        sd = 1 - sd;
+        std::cout << "PERPFEN: the FEN's side to move is illegal here; searching the other side, "
+                  << (side == Side::white ? "White" : "Black") << std::endl;
+    }
+    auto incheck = rcd.board->isIncheck(side);
+    std::cout << "PERPFEN " << egtbFile->getName() << ", lap " << perpLap << ", " << perpProbeFen
+              << ": idx " << idx << ", board " << rcd.board->getFen() << ", in check " << incheck
+              << ", scores black " << scores[0] << " white " << scores[1]
+              << ", cap flags " << caps[0] << " " << caps[1]
+              << ", time limit " << perpProbeSeconds << " s" << std::endl;
+
+    if (!(scores[sd] == EGTB_SCORE_UNSET || EgtbFile::isPerpetualForwardScore(scores[sd]) || caps[sd])) {
+        std::cout << "PERPFEN: this start is not searched in this lap (its score is set)" << std::endl;
+        std::_Exit(0);
+    }
+
+    perpNodeLimit = std::numeric_limits<i64>::max(); /// counting on, no limit
+    perpProbeRunning = true;
+
+    if (scores[1 - sd] == EGTB_SCORE_ILLEGAL) {
+        assert(incheck);
+        rcd.perpNodes = 0; rcd.perpDepthNodes.clear(); rcd.perpDepthMax = 0;
+        perpProbeTime0 = GenLib::now();
+        auto v = perpetual_check_search(rcd, idx, side);
+        std::string extra;
+        if (rcd.perpCheck && perpCheckMode != PERPCHECK_OLD) {
+            auto& c = *rcd.perpCheck;
+            extra = " (fast search: positions cached " + std::to_string(c.built) + ", memo failures "
+                + std::to_string(c.memos.size()) + ", memo hits " + std::to_string(c.memoHits)
+                + ", handed back to the old search " + std::to_string(c.fallbacks) + ")";
+        }
+        perpetuation_probe_print(rcd, "check search ENDED, " + std::to_string(v.size()) + " lines found" + extra);
+        if (!v.empty()) {
+            std::_Exit(0); /// the lap would fill these and not try the chase
+        }
+    }
+
+    rcd.perpNodes = 0; rcd.perpDepthNodes.clear(); rcd.perpDepthMax = 0;
+    perpProbeTime0 = GenLib::now();
+    PerpPathSet idxSet(idx);
+    XqChaseJudge xqChaseJudge;
+    auto v = perpetual_chase_evasion(rcd, idx, side, idx, idxSet, xqChaseJudge);
+    perpetuation_probe_print(rcd, "chase search ENDED, " + std::to_string(v.size()) + " lines found");
+    std::cout.flush();
+    std::_Exit(0);
 }
 
 i64 EgtbGenDb::perpetuation_detect()
@@ -140,10 +588,38 @@ i64 EgtbGenDb::perpetuation_detect()
     }
     
     resetAllThreadRecordCounters();
-    
+    resetDynamicRanges(egtbFile->getSize());
+
     std::vector<std::thread> threadVec;
     for (auto i = 1; i < threadRecordVec.size(); ++i) {
         threadVec.push_back(std::thread(&EgtbGenDb::perpetuation_thread_detect_checkchase, this, i));
+    }
+
+    /// -perplimit runs: a progress line every minute while the lap runs, from its own thread
+    /// so that a thread busy with one long start does not hide it
+    std::atomic<bool> lapDone { false };
+    std::thread monitor;
+    if (perpNodeLimit > 0) {
+        monitor = std::thread([this, &lapDone]() {
+            auto last = GenLib::now();
+            while (!lapDone) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                if (lapDone || GenLib::now() - last < 60000) continue;
+                last = GenLib::now();
+                i64 cn = 0, hn = 0, cms = 0, hms = 0, an = 0, ams = 0;
+                for (auto && r : threadRecordVec) {
+                    cn += r.perpCheckNodes; hn += r.perpChaseNodes; cms += r.perpCheckMs; hms += r.perpChaseMs;
+                    an += r.perpAttrCnt; ams += r.perpAttrMs;
+                }
+                std::lock_guard<std::mutex> thelock(printMutex);
+                std::cout << "\tperpetuation lap " << perpLap << " progress: "
+                          << std::min(dynNext.load(), dynSize) * 100 / std::max<i64>(1, dynSize)
+                          << "% of the indexes taken; finished starts: check " << cn << " nodes " << cms / 1000
+                          << " thread-s, chase " << hn << " nodes " << hms / 1000 << " thread-s; attractors " << an
+                          << " (" << ams / 1000 << " thread-s); after " << (GenLib::now() - time_perpetuation) / 1000
+                          << " s" << std::endl;
+            }
+        });
     }
 
     perpetuation_thread_detect_checkchase(0);
@@ -152,26 +628,52 @@ i64 EgtbGenDb::perpetuation_detect()
         t.join();
     }
     threadVec.clear();
+    lapDone = true;
+    if (monitor.joinable()) {
+        monitor.join();
+    }
 
     auto changeCnt = allThreadChangeCount();
     if (egtbVerbose) {
         std::cout << "\tperpetuation_detect END, changeCnt=" << changeCnt << std::endl;
     }
 
+    if (perpCheckMode == PERPCHECK_CMP) {
+        std::cout << "\tPERPCHECK CMP lap " << perpLap << ": check starts compared " << perpCmpStarts
+                  << ", different " << perpCmpDiffs << std::endl;
+    }
+
+    if (perpNodeLimit > 0) {
+        i64 starts = 0, nodes = 0, maxNodes = 0;
+        std::string maxFen;
+        for (auto && rcd : threadRecordVec) {
+            starts += rcd.perpStarts;
+            nodes += rcd.perpNodesTotal;
+            if (rcd.perpNodesMax > maxNodes) {
+                maxNodes = rcd.perpNodesMax;
+                maxFen = rcd.perpMaxFen;
+            }
+        }
+        std::cout << "\tperpetuation search, lap " << perpLap << ": starts " << starts << ", nodes " << nodes
+                  << ", largest start " << maxNodes << " nodes (" << maxFen << ")";
+        i64 cn = 0, hn = 0, cms = 0, hms = 0;
+        for (auto && r : threadRecordVec) {
+            cn += r.perpCheckNodes; hn += r.perpChaseNodes; cms += r.perpCheckMs; hms += r.perpChaseMs;
+        }
+        i64 an = 0, as = 0, ams = 0;
+        for (auto && r : threadRecordVec) {
+            an += r.perpAttrCnt; as += r.perpAttrStates; ams += r.perpAttrMs;
+        }
+        std::cout << "; check " << cn << " nodes " << cms / 1000 << " thread-s, chase " << hn << " nodes "
+                  << hms / 1000 << " thread-s; attractors " << an << ", states " << as << ", " << ams / 1000
+                  << " thread-s; first-proof starts (S2b) " << [&]() { i64 n = 0; for (auto && r : threadRecordVec) if (r.perpCheck) n += r.perpCheck->s2bStarts; return n; }()
+                  << "; skipped starts " << [&]() { i64 n = 0; for (auto && r : threadRecordVec) n += r.perpSkips; return n; }() << std::endl;
+    }
+
     return changeCnt;
 }
 
 
-////////
-//bool EgtbGenDb::perpetuation_score_valid(int score)
-//{
-//    return 
-//        score == EGTB_SCORE_MISSING     /// actually, it is illegal positions
-//        || score == EGTB_SCORE_UNSET
-//        || EgtbFile::isPerpetualScore(score)
-//        /// wining
-//        || (score >= EGTB_SCORE_DRAW && score <= EGTB_SCORE_MATE);
-//}
 
 
 //////////////////////////////////////////////////////////////////////////////////////////
@@ -193,7 +695,7 @@ void EgtbGenDb::perpetuation_thread_detect_check(int threadIdx)
             egtbFile->getBufScore(idx, Side::white)
         };
         
-        auto d = false;//idx == 12686640 || idx == 23621659;
+        auto d = false;
         
         if ((scores[0] != EGTB_SCORE_UNSET && scores[1] != EGTB_SCORE_UNSET)
             || (scores[0] != EGTB_SCORE_ILLEGAL && scores[1] != EGTB_SCORE_ILLEGAL)) {
@@ -201,7 +703,7 @@ void EgtbGenDb::perpetuation_thread_detect_check(int threadIdx)
         }
         
         auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok);
-        rcd.board->setFenComplete();
+        rcd.board->_setFenComplete();
         
         if (d) {
             rcd.board->printOut("board idx=" + std::to_string(idx));
@@ -247,7 +749,8 @@ void EgtbGenDb::perpetuation_thread_detect_check(int threadIdx)
 /// The side being checked tries to escape
 std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_check_evasion(EgtbGenThreadRecord& rcd, const i64 idx, const Side side, const i64 startIdx, std::unordered_map<i64, int>& idxplyMap, int ply, bool evasion_checking)
 {
-    assert(rcd.board->isIncheck(side));
+    perpetuation_count(rcd, (int)idxplyMap.size());
+assert(rcd.board->isIncheck(side));
     
     Hist hist;
 
@@ -255,25 +758,26 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_check_evasion(EgtbGenThrea
     auto check = true;
 
     /// test escape check for the side being checked
-    for(auto && move : rcd.board->gen(side)) {
+    auto& moves = rcd.perpMoveBuf(ply);
+    rcd.board->gen(moves, side);
+    for(auto && move : moves) {
         rcd.board->make(move, hist);
         
         auto r = perpetual_check_probe(rcd, hist, false);
         
         auto score = r.first;
 
-        /// it has an option to win by letting opposite be pertuation
-//        if (score == -EGTB_SCORE_PERPETUAL_CHECK) {
-//            std::map<i64, Side> m;
-//            m[idx] = side;
-//            rVec.push_back(m);
-//        } else if (score < EGTB_SCORE_DRAW) {   /// winning score
-//            check = false;
-//        } else
-        if (score == EGTB_SCORE_UNSET 
+        /// it has an option to win by letting opposite be perpetuation
+        if (r.second < 0 && EgtbFile::isPerpetualScore(score)) {
+            /// a capture into a sub-endgame position with a perpetual score: a known value, the line ends
+            /// there. A loss for the checking side is an escape to a win
+            if (score < 0) {
+                check = false;
+            }
+        } else if (score == EGTB_SCORE_UNSET
             || (EgtbFile::isPerpetualScore(score) && score < 0)) {
             if (idxplyMap.find(r.second) == idxplyMap.end()
-                && (move.piece.type != PieceType::pawn || abs(move.dest - move.from) != 9)
+                && (move.piece.type != static_cast<int>(PieceType::pawn) || abs(move.dest - move.from) != 9)
                 ) {
                 assert(r.second >= 0);
                 
@@ -308,20 +812,24 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_check_evasion(EgtbGenThrea
 
 std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_check_attack(EgtbGenThreadRecord& rcd, const i64 idx, const Side side, const i64 startIdx, std::unordered_map<i64, int>& idxplyMap, int ply, bool evasion_checking)
 {
-    Hist hist;
+    perpetuation_count(rcd, (int)idxplyMap.size());
+Hist hist;
     auto xside = getXSide(side);
 
     std::vector<std::map<i64, Side>> rVec;
 
-//    if (idxplyMap.size() >= DRAW_LEN / 3) {
-//        return rVec;
-//    }
+    /// -perpchecklen N: at most N positions on a line (0: no limit)
+    if (perpCheckLen > 0 && (i64)idxplyMap.size() >= perpCheckLen) {
+        return rVec;
+    }
 
-    std::vector<std::pair<i64, MoveFull>> list;
-    auto d = false; //startIdx == 12686640
+    auto& list = rcd.perpListBuf(ply);
+    auto d = false;
 
     /// for the side checking
-    for(auto && move : rcd.board->gen(side)) {
+    auto& moves = rcd.perpMoveBuf(ply);
+    rcd.board->gen(moves, side);
+    for(auto && move : moves) {
         rcd.board->make(move, hist);
         
         auto r = perpetual_check_probe(rcd, hist, true);
@@ -332,11 +840,14 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_check_attack(EgtbGenThread
 
         if (score <= EGTB_SCORE_DRAW) {         /// not loss scores
             check = false;
-        } else if (score == EGTB_SCORE_UNSET 
+        } else if (r.second < 0) {
+            /// a capture into a sub-endgame position the checking side loses (a perpetual score > 0 for
+            /// the side in check, a known value): a losing move, not followed
+        } else if (score == EGTB_SCORE_UNSET
                    || EgtbFile::isPerpetualScore(score)
                    ) {
             assert(rcd.board->isIncheck(xside));
-            if (move.piece.type == PieceType::pawn && abs(move.dest - move.from) == 9) {
+            if (move.piece.type == static_cast<int>(PieceType::pawn) && abs(move.dest - move.from) == 9) {
                 check = false;
             } else if (idxplyMap.find(r.second) == idxplyMap.end()) {
                 /// verify later
@@ -394,7 +905,7 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_check_attack(EgtbGenThread
 
 
 
-std::pair<int, i64> EgtbGenDb::perpetual_check_probe(EgtbGenThreadRecord& rcd, const bslib::Hist& hist, bool drawIfNotIncheck)
+std::pair<int, i64> EgtbGenDb::perpetual_check_probe(EgtbGenThreadRecord& rcd, const banksia::Hist& hist, bool drawIfNotIncheck)
 {
     std::pair<int, i64> r;
     
@@ -417,9 +928,9 @@ std::pair<int, i64> EgtbGenDb::perpetual_check_probe(EgtbGenThreadRecord& rcd, c
         }
     } else {
         r.second = -1;
-        if (rcd.board->pieceList_isThereAttacker()) {
+        if (rcd.board->hasAttackers()) {
             /// probe a sub-endgame for score
-            r.first = getScore(*rcd.board, xside);
+            r.first = scoreRetryMissing([&]() { return getScore(*rcd.board, xside); });
             if (r.first == EGTB_SCORE_MISSING) {
                 std::lock_guard<std::mutex> thelock(printMutex);
                 rcd.board->printOut("Error: missing endagme for probing below board:");
@@ -475,8 +986,12 @@ void EgtbGenDb::perpetuation_thread_detect_checkchase(int threadIdx)
     auto& rcd = threadRecordVec.at(threadIdx);
     rcd.createBoards();
     assert(rcd.fromIdx < rcd.toIdx && rcd.board && rcd.board2);
-    
-    for (auto idx = rcd.fromIdx; idx < rcd.toIdx; idx++) {
+
+    /// pieces from a shared counter, not the fixed slice rcd.fromIdx..toIdx:
+    /// the chase searches cluster in a few regions, so with fixed slices most threads would sit idle
+    i64 dynFrom, dynTo;
+    while (nextRange(dynFrom, dynTo))
+    for (auto idx = dynFrom; idx < dynTo; idx++) {
         int scores[2] = {
             egtbFile->getBufScore(idx, Side::black),
             egtbFile->getBufScore(idx, Side::white)
@@ -499,10 +1014,9 @@ void EgtbGenDb::perpetuation_thread_detect_checkchase(int threadIdx)
         }
 
         auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok);
-        rcd.board->setFenComplete();
+        rcd.board->_setFenComplete();
 
         if (d) {
-//            rcd.board->printOut();
             showData("perpetuation_thread_detect_checkchase", debugIdx, debugSide, true);
         }
 
@@ -516,15 +1030,24 @@ void EgtbGenDb::perpetuation_thread_detect_checkchase(int threadIdx)
                 /// check
                 if (scores[1 - sd] == EGTB_SCORE_ILLEGAL) {
                     assert(rcd.board->isIncheck(side));
-                    
-                    auto v = perpetual_check_evasion(rcd, idx, side, idx, idxplyMap, 1, true);
-                    
-//                    if (d) {
-//                        showData("hey", idx, side, true);
-//                        rcd.board->printOut();
-//                        
-//                        showData("perpetuation_thread_detect_checkchase v sz=" + std::to_string(v.size()), debugIdx, debugSide, true);
-//                    }
+
+                    perpetuation_start(rcd, side); if (perpNodeLimit > 0) rcd.perpStartFen += " (check search)";
+                    auto t0 = perpNodeLimit > 0 ? GenLib::now() : 0;
+                    auto v = perpetual_check_search(rcd, idx, side); /// fast or old: -perpcheck
+                    perpetuation_end(rcd);
+                    /// a big cache is freed, not kept for the next start (perpcheck.h, 12). Its counters go with
+                    /// it, so the lap line's fast-search counts (first-proof starts) are a lower bound then
+                    /// (kept below a quarter of -perpcachemb too: bytes() counts capacities, so a kept cache
+                    /// counts against the next start's limit)
+                    /// (and below half the fair share of 13, so the kept caches leave room for the big starts)
+                    if (rcd.perpCheck && rcd.perpCheck->report() > std::min({ PerpCheckCache::KeepBytes, PerpCheckCache::StartBytes / 4,
+                                                                                PerpCheckCache::fairShare() / 2 })) {
+                        rcd.perpCheck.reset();
+                    }
+                    if (perpNodeLimit > 0) {
+                        rcd.perpCheckNodes += rcd.perpNodes;
+                        rcd.perpCheckMs += GenLib::now() - t0;
+                    }
 
                     if (!v.empty()) {
                         perpetuation_fill(rcd, v, side, true);
@@ -536,10 +1059,31 @@ void EgtbGenDb::perpetuation_thread_detect_checkchase(int threadIdx)
                 
                 /// chase
                 {
+                    PerpPathSet idxSet(idx);
                     XqChaseJudge xqChaseJudge;
-                    
+
+                    perpetuation_start(rcd, side); if (perpNodeLimit > 0) rcd.perpStartFen += " (chase search)";
+                    auto t0 = perpNodeLimit > 0 ? GenLib::now() : 0;
+                    /// -perpskip: a chase search past -perplimit unwinds (perpetuation_count -> perpSkipNow) and the
+                    /// start is left out like a check-search one (PerpetualCheckSearch.md 8.9): no result for it
+                    rcd.perpSkipNow = false;
+                    rcd.perpChaseSearching = perpSkip && perpNodeLimit > 0;
                     auto v = perpetual_chase_evasion(rcd, idx, side, idx, idxSet, xqChaseJudge);
-                    
+                    rcd.perpChaseSearching = false;
+                    if (rcd.perpSkipNow) {
+                        rcd.perpSkipNow = false;
+                        rcd.perpSkips++;
+                        v.clear();
+                        std::lock_guard<std::mutex> thelock(printMutex);
+                        std::cout << "PERPETUATION SKIPPED: " << egtbFile->getName() << ", lap " << perpLap << ", a start passed "
+                                  << perpNodeLimit << " nodes: " << rcd.perpStartFen << std::endl;
+                    }
+                    perpetuation_end(rcd);
+                    if (perpNodeLimit > 0) {
+                        rcd.perpChaseNodes += rcd.perpNodes;
+                        rcd.perpChaseMs += GenLib::now() - t0;
+                    }
+
                     if (!v.empty()) {
                         perpetuation_fill(rcd, v, side, false);
                         rcd.changes++;
@@ -572,16 +1116,14 @@ void EgtbGenDb::perpetuation_debug()
     rcd.createBoards();
 
     auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok);
-    rcd.board->setFenComplete();
+    rcd.board->_setFenComplete();
     
     rcd.board->printOut("Starting");
     
     auto sd = static_cast<int>(side);
     assert (scores[sd] == EGTB_SCORE_UNSET
             && !egtbFile->flag_is_side(idx, side));
-    
-//    perpetual_chase(rcd, idx, side);
-    
+
     std::cout << "perpetuation_debug END." << std::endl;
 
     exit(0);
@@ -605,16 +1147,15 @@ void EgtbGenDb::perpetuation_thread_detect_chase(int threadIdx)
         }
 
         auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok);
-        rcd.board->setFenComplete();
+        rcd.board->_setFenComplete();
         
         for(auto sd = 0; sd < 2; ++sd) {
             auto side = static_cast<Side>(sd);
             if (scores[sd] == EGTB_SCORE_UNSET
 //                && !egtbFile->flag_is_side(idx, side)
                 ) {
-//                perpetual_chase(rcd, idx, side);
                                 
-                std::set<i64> idxSet { idx };
+                PerpPathSet idxSet(idx);
                 XqChaseJudge xqChaseJudge;
 
                 auto v = perpetual_chase_evasion(rcd, idx, side, idx, idxSet, xqChaseJudge);
@@ -628,63 +1169,57 @@ void EgtbGenDb::perpetuation_thread_detect_chase(int threadIdx)
     } /// for idx
 }
 
-//std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase(EgtbGenThreadRecord& rcd, const i64 idx, const Side side)
-//{
-//    std::set<i64> idxSet { idx };
-//    XqChaseJudge xqChaseJudge;
-//
-//    auto v = perpetual_chase_evasion(rcd, idx, side, idx, idxSet, xqChaseJudge);
-//    
-//    if (v.empty()) {
-//        egtbFile->flag_set_side(idx, side);
-//    } else {
-//        perpetuation_fill(rcd, v, side, false);
-//        rcd.changes++;
-//    }
-//    return v;
-//}
-
-
 /*
  * The side tries to escape its pieces from being chased.
  * If it has a chance, it will remain the status of being chased
  * for further moves
  */
-std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_evasion(EgtbGenThreadRecord& rcd, const i64 idx, const Side side, const i64 startIdx, std::set<i64>& idxSet, XqChaseJudge& chaseJudge)
+std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_evasion(EgtbGenThreadRecord& rcd, const i64 idx, const Side side, const i64 startIdx, PerpPathSet& idxSet, XqChaseJudge& chaseJudge)
 {
-    chase_evasion_cnt++;
+    perpetuation_count(rcd, (int)idxSet.size());
     
     std::vector<std::map<i64, Side>> rVec;
+    if (rcd.perpSkipNow) {
+        return rVec;   /// -perpskip: the start is being left out, unwind (its result is dropped)
+    }
     
     if (!chaseJudge.addBoard(*rcd.board, side)) {
         chaseJudge.removeLastBoard();
         return rVec;
     }
 
-    chase_len_max = std::max<i64>(chase_len_max, chaseJudge.addingCnt);
     auto beingChased = true;
 
     /// test escape chasing for the side being chased
     Hist hist;
-    for(auto && move : rcd.board->gen(side)) {
+    auto& moves = rcd.perpMoveBuf(chaseJudge.addingCnt);
+    rcd.board->gen(moves, side);
+    for(auto && move : moves) {
         rcd.board->make(move, hist);
         
         auto r = perpetual_chase_probe(rcd, hist);
         
         auto score = r.first; /// in the view of xside
         
-        if (score == EGTB_SCORE_UNSET
+        if (r.second < 0 && EgtbFile::isPerpetualScore(score)) {
+            /// a capture into a sub-endgame position with a perpetual score: a known value, the line ends
+            /// there. A loss for the chasing side is an escape to a win
+            if (score < 0) {
+                beingChased = false;
+                rVec.clear();
+            }
+        } else if (score == EGTB_SCORE_UNSET
             || (EgtbFile::isPerpetualScore(score) && score < 0 && score != -EGTB_SCORE_PERPETUAL_CHECK)
             ) {
 
-            if (idxSet.find(r.second) == idxSet.end()
-                && (move.piece.type != PieceType::pawn || abs(move.dest - move.from) != 9)
+            if (!idxSet.has(r.second)
+                && (move.piece.type != static_cast<int>(PieceType::pawn) || abs(move.dest - move.from) != 9)
                 ) {
                 assert(r.second >= 0);
                 idxSet.insert(r.second);
                 auto v = perpetual_chase_attack(rcd, r.second, getXSide(side), startIdx, idxSet, chaseJudge);
                 idxSet.erase(r.second);
-                assert(idxSet.find(r.second) == idxSet.end());
+                assert(!idxSet.has(r.second));
 
                 if (!v.empty()) {
                     for(auto && m : v) {
@@ -714,16 +1249,16 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_evasion(EgtbGenThrea
  * The side tries to chase some pieces
  * if it has any chance to be win or draw, it will take instead
  */
-std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThreadRecord& rcd, const i64 idx, const Side side, const i64 startIdx, std::set<i64>& idxSet, XqChaseJudge& chaseJudge)
+std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThreadRecord& rcd, const i64 idx, const Side side, const i64 startIdx, PerpPathSet& idxSet, XqChaseJudge& chaseJudge)
 {
-    chase_atk_cnt++;
+    perpetuation_count(rcd, (int)idxSet.size());
     auto d = false;//startIdx == debugIdx;
     if (d) {
         debugCnt++;
     }
     
     std::vector<std::map<i64, Side>> rVec;
-    if (idxSet.size() >= DRAW_LEN / 3) {
+    if (rcd.perpSkipNow || idxSet.size() >= DRAW_LEN / 3) {   /// perpSkipNow: -perpskip, unwind
         return rVec;
     }
     
@@ -731,34 +1266,38 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThread
         chaseJudge.removeLastBoard();
         return rVec;
     }
-    chase_len_max = std::max<i64>(chase_len_max, chaseJudge.addingCnt);
     
     if (d) {
         rcd.board->printOut("chase_attack in progress, startIdx=" + std::to_string(startIdx) +
-                            ", idx=" + std::to_string(idx) + ", side=" + Funcs::side2String(side));
+                            ", idx=" + std::to_string(idx) + ", side=" + side2String(side, false));
     }
     
     Hist hist;
     auto chasing = true;
     
     /// Find any better alternative moves, before going deeper
-    std::vector<std::pair<i64, MoveFull>> list;
-    for(auto && move : rcd.board->gen(side)) {
+    auto& list = rcd.perpListBuf(chaseJudge.addingCnt);
+    auto& moves = rcd.perpMoveBuf(chaseJudge.addingCnt);
+    rcd.board->gen(moves, side);
+    for(auto && move : moves) {
         rcd.board->make(move, hist);
         
         auto r = perpetual_chase_probe(rcd, hist);
         
         auto score = r.first; /// score in xside view
         
-        if (score == EGTB_SCORE_UNSET
+        if (r.second < 0 && score > 0 && EgtbFile::isPerpetualScore(score)) {
+            /// a capture into a sub-endgame position the chasing side loses (a known perpetual value):
+            /// a losing move, not followed
+        } else if (score == EGTB_SCORE_UNSET
             || (score > 0 && EgtbFile::isPerpetualScore(score))
             ) {
-            if (move.piece.type == PieceType::pawn && abs(move.dest - move.from) == 9) {
+            if (move.piece.type == static_cast<int>(PieceType::pawn) && abs(move.dest - move.from) == 9) {
                 chasing = false;
             } else {
                 
                 /// no repetition - will be visted later in the next step
-                if (idxSet.find(r.second) == idxSet.end()
+                if (!idxSet.has(r.second)
                     ) {
                     std::pair<i64, MoveFull> p;
                     p.first = r.second;
@@ -771,7 +1310,7 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThread
                     } else {
                         /// the position is in a repetition -> query chase result
                         auto r = chaseJudge.evaluate();
-                        chasing = r.result == GameResultType::win || r.result == GameResultType::loss;
+                        chasing = r.result == ResultType::win || r.result == ResultType::loss;
                         if (chasing) {
                             std::map<i64, Side> m;
                             m[idx] = side;
@@ -797,7 +1336,7 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThread
     
     for(auto && m : list) {
         rcd.board->make(m.second, hist);
-        assert(idxSet.find(m.first) == idxSet.end());
+        assert(!idxSet.has(m.first));
         assert(m.first >= 0);
         
         idxSet.insert(m.first);
@@ -822,7 +1361,7 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThread
 } /// perpetual_chase_attack
 
 /// return score-idx
-std::pair<int, i64> EgtbGenDb::perpetual_chase_probe(EgtbGenThreadRecord& rcd, const bslib::Hist& hist)
+std::pair<int, i64> EgtbGenDb::perpetual_chase_probe(EgtbGenThreadRecord& rcd, const banksia::Hist& hist)
 {
     std::pair<int, i64> r;
     
@@ -840,9 +1379,9 @@ std::pair<int, i64> EgtbGenDb::perpetual_chase_probe(EgtbGenThreadRecord& rcd, c
         r.first = egtbFile->getBufScore(r.second, xside);
     } else { /// capturing
         r.second = -1;
-        if (rcd.board->pieceList_isThereAttacker()) {
+        if (rcd.board->hasAttackers()) {
             /// probe a sub-endgame for score
-            r.first = getScore(*rcd.board, xside);
+            r.first = scoreRetryMissing([&]() { return getScore(*rcd.board, xside); });
             if (r.first == EGTB_SCORE_MISSING) {
                 std::lock_guard<std::mutex> thelock(printMutex);
                 rcd.board->printOut("Error: missing endagme for probing the board:");
@@ -863,10 +1402,14 @@ std::pair<int, i64> EgtbGenDb::perpetual_chase_probe(EgtbGenThreadRecord& rcd, c
 void EgtbGenDb::perpetuation_propaganda(int lap)
 {
     resetAllThreadRecordCounters();
-    egtbFile->clearFlagBuffer();
+    /// the side marks only: the capture marks of lap 0's init stay until their positions are resolved,
+    /// so from lap 1 on a provisional capture value (below) keeps its mark
+    egtbFile->clearSideFlags();
 
     /// Init
     {
+        EgtbGenFile::traceStage = "lap " + std::to_string(lap) + " propagation init";
+        resetDynamicRanges(egtbFile->getSize());
         std::vector<std::thread> threadVec;
         for (auto i = 1; i < threadRecordVec.size(); ++i) {
             threadVec.push_back(std::thread(&EgtbGenDb::perpetuation_thread_propaganda_init, this, i, lap));
@@ -894,12 +1437,7 @@ void EgtbGenDb::perpetuation_propaganda(int lap)
     for(auto tryCnt = 2, ply = 0; ply < maxPly; ply++, side = getXSide(side)) {
         
         resetAllThreadRecordCounters();
-        
-//        /// Clear all side-marks
-//        for(i64 idx = 0; idx < egtbFile->getSize() / 2 + 1; idx++) {
-//            egtbFile->flags[idx] &= ~(3 | 3 << 4);
-//        }
-        
+
         /// Fill positions by two phrases and two sides, we should not combine them info one to avoid being
         /// conflicted on writting between threads
         /// phase 0: fill winning positions, mark losing positions by retro/backward moves
@@ -907,7 +1445,10 @@ void EgtbGenDb::perpetuation_propaganda(int lap)
 
         for(auto phase = 0; phase < 2; phase++) {
             for(auto sd = 0; sd < 2; sd++) {
-                
+
+                EgtbGenFile::traceStage = "lap " + std::to_string(lap) + " propagation ply " + std::to_string(ply)
+                    + " phase " + std::to_string(phase) + " side " + (sd ? "w" : "b");
+                resetDynamicRanges(egtbFile->getSize());
                 std::vector<std::thread> threadVec;
                 for (auto i = 1; i < threadRecordVec.size(); ++i) {
                     threadVec.push_back(std::thread(&EgtbGenDb::perpetuation_thread_propaganda, this, i, ply, sd, phase));
@@ -926,11 +1467,12 @@ void EgtbGenDb::perpetuation_propaganda(int lap)
 
         auto changeCnt = allThreadChangeCount();
         allChangeCnt += changeCnt;
-        //if (egtbVerbose) {
             std::cout << " Ply: " << ply << ", perpetuation_propaganda changeCnt = " << changeCnt << std::endl;
-        //}
         
-        if (changeCnt == 0 && ply + 1 >= maxPly) {
+        /// Go on while a ply still changes something: the values filled at ply p are processed at
+        /// ply p + 1, and a ply without changes ends the loop.
+        /// Values past DRAW_LEN plies are draws by the 60-move rule (perpetuation_propaganda_probe)
+        if (changeCnt > 0 && ply + 1 >= maxPly && maxPly < DRAW_LEN + 4) {
             maxPly++;
         }
     }
@@ -945,9 +1487,11 @@ void EgtbGenDb::perpetuation_thread_propaganda_init(int threadIdx, int lap)
     auto& rcd = threadRecordVec.at(threadIdx);
     assert(rcd.fromIdx < rcd.toIdx && rcd.board);
     rcd.n = 0;
-    
+
     Hist hist;
-    for (auto idx = rcd.fromIdx; idx < rcd.toIdx; idx++) {
+    i64 dynFrom, dynTo; /// dynamic pieces
+    while (nextRange(dynFrom, dynTo))
+    for (auto idx = dynFrom; idx < dynTo; idx++) {
         int scores[2] = {
             egtbFile->getBufScore(idx, Side::black),
             egtbFile->getBufScore(idx, Side::white)
@@ -1034,9 +1578,11 @@ void EgtbGenDb::perpetuation_thread_propaganda(int threadIdx, int ply, int sd, i
     const auto fillScore_chase = -score_chase + 1;
     
     const auto side = static_cast<Side>(sd), xside = getXSide(side);
-    
-    for (auto idx = rcd.fromIdx; idx < rcd.toIdx; idx++) {
-        
+
+    i64 dynFrom, dynTo; /// dynamic pieces
+    while (nextRange(dynFrom, dynTo))
+    for (auto idx = dynFrom; idx < dynTo; idx++) {
+
         if (phase == 0) {
             auto oScore = egtbFile->getBufScore(idx, side);
             if (!EgtbFile::isPerpetualScore(oScore)) {
@@ -1072,7 +1618,10 @@ void EgtbGenDb::perpetuation_thread_propaganda(int threadIdx, int ply, int sd, i
                 else if ((score_check == oScore || score_chase == oScore) && oScore > 0)
                 {
                     egtbFile->flag_clear_side(idx, side);
-                    
+
+                    /// setBufScore(rcd, ...) finds the mirror from rcd.board, which must hold this position,
+                    /// not the last one set up in this thread (PerpetualCheckSearch.md 8.9)
+                    auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok); (void)ok;
                     auto vec = setBufScore(rcd, idx, oScore, side);
                     assert(vec.size() > 0 && vec.size() <= 2);
                     egtbFile->flag_clear_cap(idx, side);
@@ -1114,8 +1663,11 @@ void EgtbGenDb::perpetuation_thread_propaganda(int threadIdx, int ply, int sd, i
                     
                     if (rScore != EGTB_SCORE_ILLEGAL) {
                         
-                        /// Winning score will be filled right now (they are parents's positions of the given one)
-                        if (fillScore > 0) {
+                        /// Winning score will be filled right now (they are parents's positions of the given one).
+                        /// Not past 120 plies: a longer "toward" value is a draw by the 60-move rule, as the
+                        /// probe treats it
+                        if (fillScore > 0 && EgtbFile::isPerpetualScoreOver120(fillScore)) {
+                        } else if (fillScore > 0) {
                             if (rScore == EGTB_SCORE_UNSET
                                 || egtbFile->flag_is_cap(rIdx, xside)
                                 || rScore == fillScore
@@ -1184,275 +1736,6 @@ void EgtbGenDb::perpetuation_thread_propaganda(int threadIdx, int ply, int sd, i
 }
 
 /////////////////////////
-/*
-int EgtbGenDb::perpetuation_thread_propaganda_set_parent_flag(EgtbGenThreadRecord& rcd, i64 idx, GenBoard* board, Side side, int oscore)
- {
-     Hist hist;
-     auto xside = getXSide(side);
-     
-     auto cnt = 0;
-     
-     auto d = false;//idx == 297104599;
-     if (d) {
-         board->printOut("perpetuation_thread_propaganda_set_parent_flag, starting");
-     }
-     
-     for(auto && move : board->gen_backward_quiet(side)) {
-         board->make(move, hist); assert(hist.cap.isEmpty());
-         
-         if (!board->isIncheck(xside)) {
-             assert(board->isValid());
-             
-             auto rIdx = egtbFile->getIdx(*board).key; assert(rIdx >= 0);
-             
-             /// parents
-             auto sc = egtbFile->getBufScore(rIdx, side);
-             auto asc = std::abs(sc);
-             
-             if (d) {
-                 std::string s = "set_parent_flag, idx=" + std::to_string(idx)
-                 + ", move=" + board->toString(move)
-                 + ", rIdx=" + std::to_string(rIdx)
-                 + ", sc=" + std::to_string(sc);
-
-                 board->printOut(s);
-             }
-             
-             if (sc == EGTB_SCORE_UNSET
-                 || (EgtbFile::isPerpetualScore(sc)
- //                    && sc != -oscore
-                     && asc != EGTB_SCORE_PERPETUAL_CHECK && asc != EGTB_SCORE_PERPETUAL_CHASE)
-                 ) {
-                 egtbFile->flag_set_cap(rIdx, side);
-                 cnt++;
-                 auto sIdx = getFlipIdx(rcd, rIdx);
-                 if (sIdx >= 0) {
-                     egtbFile->flag_set_cap(sIdx, side);
-                     cnt++;
-                 }
-             }
-             
-         }
-         
-         board->takeBack(hist);
-     }
-     rcd.changes += cnt;
-     return cnt;
- }
-
-
-
-void EgtbGenDb::perpetuation_propaganda0()
-{
-    if (egtbVerbose) {
-        std::cout << "\tperpetuation_propaganda BEGIN" << std::endl;
-    }
-    
-    resetAllThreadRecordCounters();
-    egtbFile->clearFlagBuffer();
-    
-    /// Init
-    {
-        std::vector<std::thread> threadVec;
-        for (auto i = 1; i < threadRecordVec.size(); ++i) {
-            threadVec.push_back(std::thread(&EgtbGenDb::perpetuation_thread_propaganda_init0, this, i));
-        }
-        
-        perpetuation_thread_propaganda_init0(0);
-        
-        for (auto && t : threadVec) {
-            t.join();
-        }
-        threadVec.clear();
-    }
-    
-    for(auto ply = 0; ply < 200; ply++) {
-        resetAllThreadRecordCounters();
-        
-        /// convert flags
-        for(i64 idx = 0; idx < egtbFile->getSize(); idx++) {
-            for(auto sd = 0; sd < 2; sd++) {
-                auto side = static_cast<Side>(sd);
-                if (egtbFile->flag_is_cap(idx, side)) {
-                    egtbFile->flag_set_side(idx, side);
-                    egtbFile->flag_clear_cap(idx, side);
-                }
-            }
-        }
-        
-        
-        std::vector<std::thread> threadVec;
-        for (auto i = 1; i < threadRecordVec.size(); ++i) {
-            threadVec.push_back(std::thread(&EgtbGenDb::perpetuation_thread_propaganda0, this, i, ply));
-        }
-        
-        perpetuation_thread_propaganda0(0, ply);
-        
-        for (auto && t : threadVec) {
-            t.join();
-        }
-        
-        auto changeCnt = allThreadChangeCount();
-        
-        if (egtbVerbose) {
-            std::cout << "\tPly: " << ply << ", changeCnt = " << changeCnt << std::endl;
-        }
-        
-        if (changeCnt == 0) {
-            break;
-        }
-    }
-    
-    if (egtbVerbose) {
-        std::cout << "\tperpetuation_propaganda DONE!" << std::endl;
-    }
-}
-
-void EgtbGenDb::perpetuation_thread_propaganda_init0(int threadIdx)
-{
-    auto& rcd = threadRecordVec.at(threadIdx);
-    assert(rcd.fromIdx < rcd.toIdx && rcd.board);
-    
-    Hist hist;
-    for (auto idx = rcd.fromIdx; idx < rcd.toIdx; idx++) {
-        int scores[2] = {
-            egtbFile->getBufScore(idx, Side::black),
-            egtbFile->getBufScore(idx, Side::white)
-        };
-        
-        if (scores[0] == EGTB_SCORE_ILLEGAL && scores[1] == EGTB_SCORE_ILLEGAL) {
-            continue;
-        }
-        
-        auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok);
-        
-        auto d = false; //idx == debugIdx;
-        if (d) {
-            rcd.board->printOut("perpetuation_thread_propaganda_init");
-        }
-        
-        for(auto sd = 0; sd < 2; ++sd) {
-            auto side = static_cast<Side>(sd);
-            auto xside = static_cast<Side>(1 - sd);
-            if (EgtbGenFile::isPerpetualScore(scores[sd])) {
-                rcd.changes += perpetuation_thread_propaganda_set_parent_flag(rcd, idx, rcd.board, xside, scores[sd]);
-            }
-            
-            /// If the position can capture and it is a perpetuations, mark itself
-            if (!rcd.board->isIncheck(xside)) {
-                auto b = false;
-                for(auto && move : rcd.board->gen(side)) {
-                    if (rcd.board->isEmpty(move.dest)) {
-                        continue;
-                    }
-                    
-                    rcd.board->make(move, hist);
-                    if (!rcd.board->isIncheck(side)) {
-                        assert(!hist.cap.isEmpty());
-                        auto score = getScore(*rcd.board, xside);
-                        
-                        if (d) {
-                            rcd.board->printOut("perpetuation_thread_propaganda_init, score: " + std::to_string(score));
-                        }
-                        
-                        if (EgtbGenFile::isPerpetualScore(score)) {
-                            egtbFile->flag_set_side(idx, side);
-                            b = true;
-                        }
-                    }
-                    rcd.board->takeBack(hist);
-                    if (b) {
-                        break;
-                    }
-                }
-            }
-            
-        } /// for sd
-    } /// for idx
-}
-
-void EgtbGenDb::perpetuation_thread_propaganda0(int threadIdx, int ply)
-{
-    auto& rcd = threadRecordVec.at(threadIdx);
-    assert(rcd.fromIdx < rcd.toIdx && rcd.board);
-    
-    Hist hist;
-    
-    
-    for (auto idx = rcd.fromIdx; idx < rcd.toIdx; idx++) {
-        bool flags[2] = {
-            egtbFile->flag_is_side(idx, Side::black),
-            egtbFile->flag_is_side(idx, Side::white)
-        };
-
-        auto d = false; //idx == 136753;
-        
-        if (d) {
-            d = d;
-        }
-
-        if (!flags[0] && !flags[1]) {
-            continue;
-        }
-        
-        auto ok = egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white); assert(ok);
-        
-        if (d) {
-            rcd.board->printOut("Imhere");
-            showData("", idx, Side::black, true);
-        }
-        for(auto sd = 0; sd < 2; ++sd) {
-            if (!flags[sd]) {
-                continue;
-            }
-            
-            auto side = static_cast<Side>(sd);
-            
-            auto score = perpetuation_propaganda_probe(*rcd.board, side);
-            
-            if (idx == debugIdx) {
-                std::cout << "perpetuation_thread_propaganda0, idx=" << idx << ", score=" << score << std::endl;
-            }
-
-            if (score == EGTB_SCORE_UNSET) {
-                continue;
-            }
-            assert(!EgtbFile::isPerpetualScoreOver120(score));
-            
-            auto sc = egtbFile->getBufScore(idx, side);
-            if (score == sc) {
-                egtbFile->flag_clear_side(idx, side);
-                auto sIdx = getFlipIdx(rcd, idx);
-                if (sIdx >= 0) {
-                    egtbFile->flag_clear_side(sIdx, side);
-                }
-                continue;
-            }
-            
-            auto vec = setBufScore(rcd, idx, score, side);
-            assert(vec.size() > 0 && vec.size() <= 2);
-            egtbFile->flag_clear_side(idx, side);
-            
-            if (vec.size() > 1) {
-                egtbFile->flag_clear_side(vec[1], side);
-            }
-            
-            if (vec.front() == debugIdx || vec.back() == debugIdx) {
-                auto b = EgtbGenFile::isPerpetualScore(score);
-                showData("Set data score = " + std::to_string(score) + ", b=" + std::to_string(b), vec.front(), Side::none, true);
-            }
-            
-            if (EgtbGenFile::isPerpetualScore(score))
-            {
-                auto xside = static_cast<Side>(1 - sd);
-                perpetuation_thread_propaganda_set_parent_flag(rcd, idx, rcd.board, xside, score);
-            }
-            
-            rcd.changes++;
-        } /// for sd
-    } /// for idx
-}
-*/
 
 int EgtbGenDb::perpetuation_propaganda_probe(GenBoard& board, Side side)
 {
@@ -1472,9 +1755,9 @@ int EgtbGenDb::perpetuation_propaganda_probe(GenBoard& board, Side side)
                 auto idx2 = egtbFile->getIdx(board).key;
                 score = egtbFile->getBufScore(idx2, xside);
             } else {
-                if (board.pieceList_isThereAttacker()) {
+                if (board.hasAttackers()) {
                     /// probe a sub-endgame for score
-                    score = getScore(board, xside);
+                    score = scoreRetryMissing([&]() { return getScore(board, xside); });
                     if (score == EGTB_SCORE_MISSING) {
                         std::lock_guard<std::mutex> thelock(printMutex);
                         board.printOut("Error: missing endagme for probing below board:");

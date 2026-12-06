@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -23,6 +22,8 @@
 #include <vector>
 #include <sstream>
 #include <assert.h>
+
+#include <chrono>
 
 #include "defs.h"
 
@@ -47,8 +48,6 @@ public:
     
     static void copy_file(const std::string& dest_file, const std::string& srce_file);
     
-//    static i64 getFileSize(const std::string& fileName);
-//    static std::vector<std::string> listdir(std::string dirname);
     static void createFolder(std::string dirname);
     
     
@@ -56,6 +55,10 @@ public:
     static std::string formatString(uint64_t num, bool format = true);
     
     static std::string formatPeriod(int seconds);
+
+    /// Physical memory that is free now (Windows, Linux) or half of all (macOS, where "free" means
+    /// little), in bytes; 0 if unknown. For -subram auto
+    static long long freePhysicalMemory();
     static std::string currentTimeDate();
     static std::string number_percent(i64 num, i64 sz);
     
@@ -65,6 +68,16 @@ public:
     static void appendStringToFile(const std::string& filepath, const std::string& string);
     
     static uint64_t rand64();
+
+    /// These were in Funcs of the old core
+    static std::chrono::milliseconds::rep now();
+    static bool isInteger(const std::string& str);
+    static int flip(int pos, banksia::FlipMode flipMode);
+    static banksia::FlipMode flip(banksia::FlipMode oMode, banksia::FlipMode flipMode);
+    static int charactorToPieceType(char ch);
+
+    /// piece letters, indexed by piece types
+    static const std::string pieceTypeName;
 };
 
 extern const std::string originalFen;

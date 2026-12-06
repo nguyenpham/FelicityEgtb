@@ -4,7 +4,7 @@ Below is the table of all endgames of 5 men for chess. They are a total of 149 e
 
 Compared with current existing EGTBs, our one (uncompressed 42 GB) is better than Edward's (uncompressed, 56 GB estimated), but it is worse, compared with Gaviota (6.5 GB, vs 8.75 GB). Especially, it is not on the same rank to be compared with Syzygy 5 men (0.9 GB)!
 
-However, our size is just an estimate, we hope the real compress ratio is a bit better or be improved. We may reduce the size but omit some unnecessary endgames too (such as kqqqk, krrrk…).
+However, our size is just an estimate at the beginning. The real compress ratio is a bit better. We may reduce the size but omit some unnecessary endgames too (such as kqqqk, krrrk…).
 
 The largest endgames are just 355 M (kqbkp). They will take about 710 MB if we allocate in memory for 2 sides, using only 1 byte to store information for each index. That size is fine to store in the memory of modern computers. The total size of 9 GB is fine too for downloading and storing.
 

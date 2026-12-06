@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -18,26 +17,14 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <thread>
+#include <cstring>
 
 #include "fegtb.h"
 
-/// for scaning files from a given path
-#ifdef _WIN32
-
-#include <windows.h>
-
-#else
-
-#include <glob.h>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <fstream>
-
-#endif
-
 /// for compression
-#include "../lzma/7zTypes.h"
-#include "../lzma/LzmaDec.h"
+#include "3rdparty/lzma/7zTypes.h"
+#include "3rdparty/lzma/LzmaDec.h"
 
 
 /*
@@ -48,7 +35,8 @@ namespace fegtb {
 
     bool egtbVerbose = false;
 
-    std::string getFileName(const std::string& path) {
+    std::string getFileName(const std::string& path)
+    {
         auto pos = path.find_last_of("/\\");
         std::string str = pos != std::string::npos ? path.substr(pos + 1) : path;
         pos = str.find_last_of(".");
@@ -58,112 +46,131 @@ namespace fegtb {
         return str;
     }
 
-    std::string getVersion() {
+    std::string getVersion()
+    {
         char buf[10];
         snprintf(buf, sizeof(buf), "%d.%02d", EGTB_VERSION >> 8, EGTB_VERSION & 0xff);
         return buf;
     }
 
 
-#ifdef _WIN32
-    static void findFiles(std::vector<std::string>& names, const std::string& dirname) {
-        std::string search_path = dirname + "/*.*";
-
-        WIN32_FIND_DATAA file;
-        HANDLE search_handle = FindFirstFileA(search_path.c_str(), &file);
-        if (search_handle) {
-            do {
-                std::string fullpath = dirname + std::string("/") + std::string(file.cFileName);
-                if ((file.dwFileAttributes | FILE_ATTRIBUTE_DIRECTORY) == FILE_ATTRIBUTE_DIRECTORY && (file.cFileName[0] != '.')) {
-                    findFiles(names, fullpath);
-                } else {
-                    names.push_back(fullpath);
-                }
-            } while (FindNextFileA(search_handle, &file));
-            ::FindClose(search_handle);
-        }
+    /// Directory listing comes from the core (base/fileutil.cpp) rather than a private copy
+    std::vector<std::string> listdir(std::string dirname)
+    {
+        return banksia::listdir(dirname);
     }
 
-    std::vector<std::string> listdir(std::string dirname) {
-        std::vector<std::string> names;
-        findFiles(names, dirname);
-        return names;
+    static void* _allocForLzma(ISzAllocPtr, size_t size)
+    {
+        return malloc(size);
     }
-
-#else
-
-    std::vector<std::string> listdir(std::string dirname) {
-        DIR* d_fh;
-        struct dirent* entry;
-
-        std::vector<std::string> vec;
-
-        while( (d_fh = opendir(dirname.c_str())) == NULL) {
-            return vec;
-        }
-
-        dirname += "/";
-
-        while ((entry=readdir(d_fh)) != NULL) {
-
-            // Don't descend up the tree or include the current directory
-            if(strncmp(entry->d_name, "..", 2) != 0 &&
-               strncmp(entry->d_name, ".", 1) != 0) {
-
-                // If it's a directory print it's name and recurse into it
-                if (entry->d_type == DT_DIR) {
-                    auto vec2 = listdir(dirname + entry->d_name);
-                    vec.insert(vec.end(), vec2.begin(), vec2.end());
-                }
-                else {
-                    auto s = dirname + entry->d_name;
-                    vec.push_back(s);
-                }
-            }
-        }
-
-        closedir(d_fh);
-        return vec;
+    static void _freeForLzma(ISzAllocPtr, void* addr)
+    {
+        free(addr);
     }
-
-#endif
-
-    static void * _allocForLzma(ISzAllocPtr, size_t size) { return malloc(size); }
-    static void _freeForLzma(ISzAllocPtr, void *addr) { free(addr); }
     static ISzAlloc _szAllocForLzma = { _allocForLzma, _freeForLzma };
 
-    static const Byte lzmaPropData[5] = { 93, 0, 0, 0, 1 };
-
-    int decompress(char *dst, int uncompresslen, const char *src, int slen) {
+    /// lc/lp/pb, then the dictionary size (16 MB) of the encoder, little endian
+    int decompress(char* dst, int uncompresslen, const char* src, int slen, int lzmaProps)
+    {
+        const Byte lzmaPropData[5] = { static_cast<Byte>(lzmaProps), 0, 0, 0, 1 };
         SizeT srcLen = slen, dstLen = uncompresslen;
         ELzmaStatus lzmaStatus;
 
-        SRes res = LzmaDecode(
-                              (Byte *)dst, &dstLen,
-                              (const Byte *)src, &srcLen,
-                              lzmaPropData, LZMA_PROPS_SIZE,
-                              LZMA_FINISH_ANY,
-                              &lzmaStatus, &_szAllocForLzma
-                              );
+        SRes res = LzmaDecode((Byte*)dst, &dstLen, (const Byte*)src, &srcLen, lzmaPropData, LZMA_PROPS_SIZE,
+                              LZMA_FINISH_ANY, &lzmaStatus, &_szAllocForLzma);
         return res == SZ_OK ? (int)dstLen : -1;
     }
 
-    i64 decompressAllBlocks(int blocksize, int blocknum, u32* blocktable, char *dest, i64 uncompressedlen, const char *src, i64 slen) {
-        auto *s = src;
+    int egtbLoadThreads = 1;
+
+    /// The blocks of [from, to) (block i holds bytes i * blocksize.. of dest). Block sizes come from
+    /// the table: its items are the END offsets of the blocks in src. True if every block decodes to
+    /// exactly its size; only well-formed data is decoded here, broken data goes to the serial loop
+    static bool decompressBlockRange(int from, int to, int blocksize, const u8* blocktable, int blockTableItemSize,
+                                     char* dest, i64 uncompressedlen, const char* src, i64 slen, int lzmaProps)
+    {
+        i64 prevEnd = from == 0 ? 0 : EgtbFile::getBlockTableItem(blocktable, blockTableItemSize, from - 1);
+        for (auto i = from; i < to; i++) {
+            auto uncompressed = false;
+            auto blockEnd = EgtbFile::getBlockTableItem(blocktable, blockTableItemSize, i, &uncompressed);
+            auto blocksz = blockEnd - prevEnd;
+            auto s = src + prevEnd;
+            prevEnd = blockEnd;
+
+            auto ofs = (i64)i * blocksize;
+            auto left = uncompressedlen - ofs;
+            if (blocksz <= 0 || blockEnd > slen || left <= 0) {
+                return false;
+            }
+            auto curBlockSize = (int)std::min<i64>(left, (i64)blocksize);
+            if (uncompressed) {
+                if (blocksz != curBlockSize) {
+                    return false;
+                }
+                memcpy(dest + ofs, s, blocksz);
+            } else if (decompress(dest + ofs, curBlockSize, s, (int)blocksz, lzmaProps) != curBlockSize) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    i64 decompressAllBlocks(int blocksize, int blocknum, const u8* blocktable, int blockTableItemSize,
+                            char* dest, i64 uncompressedlen, const char* src, i64 slen, int lzmaProps)
+    {
+        assert(blockTableItemSize == 4 || blockTableItemSize == 5);
+
+        /// Several threads, each a run of whole blocks (egtbLoadThreads). Every block has its own
+        /// place in dest (i * blocksize), so the threads never touch the same bytes and the result
+        /// is the one of the loop below. Anything unusual (a short or broken block) is left to that
+        /// loop, which then decides as it always did
+        if (egtbLoadThreads > 1 && blocknum >= 64 && (i64)blocknum * blocksize >= uncompressedlen) {
+            auto n = std::min(egtbLoadThreads, blocknum / 16);
+            std::vector<std::thread> threads;
+            std::vector<char> ok(n, 0);
+            for (auto t = 0; t < n; t++) {
+                auto from = (int)((i64)blocknum * t / n), to = (int)((i64)blocknum * (t + 1) / n);
+                threads.emplace_back([=, &ok]() {
+                    ok[t] = decompressBlockRange(from, to, blocksize, blocktable, blockTableItemSize,
+                                                 dest, uncompressedlen, src, slen, lzmaProps);
+                });
+            }
+            for (auto&& th : threads) {
+                th.join();
+            }
+            if (std::all_of(ok.begin(), ok.end(), [](char c) { return c != 0; })) {
+                return uncompressedlen;
+            }
+        }
+
+        auto* s = src;
         auto p = dest;
 
-        for(auto i = 0; i < blocknum; i++) {
-            auto blocksz = (blocktable[i] & ~EGTB_UNCOMPRESS_BIT) - (i == 0 ? 0 : (blocktable[i - 1] & ~EGTB_UNCOMPRESS_BIT));
-            auto uncompressed = blocktable[i] & EGTB_UNCOMPRESS_BIT;
+        i64 prevEnd = 0;
+        for (auto i = 0; i < blocknum; i++) {
+            auto uncompressed = false;
+            auto blockEnd = EgtbFile::getBlockTableItem(blocktable, blockTableItemSize, i, &uncompressed);
+            auto blocksz = blockEnd - prevEnd;
+            prevEnd = blockEnd;
+
+            auto left = uncompressedlen - (i64)(p - dest);
+            if (blocksz <= 0 || blockEnd > slen || left <= 0) {
+                return -1;
+            }
+            auto curBlockSize = (int)std::min<i64>(left, (i64)blocksize);
 
             if (uncompressed) {
+                if (blocksz > curBlockSize) {
+                    return -1;
+                }
                 memcpy(p, s, blocksz);
                 p += blocksz;
             } else {
-                auto left = uncompressedlen - (i64)(p - dest);
-                auto curBlockSize = (int)std::min<i64>(left, (i64)blocksize);
-
-                auto originSz = decompress((char*)p, curBlockSize, s, blocksz);
+                auto originSz = decompress((char*)p, curBlockSize, s, (int)blocksz, lzmaProps);
+                if (originSz != curBlockSize) {
+                    return -1;
+                }
                 p += originSz;
             }
             s += blocksz;
@@ -172,4 +179,3 @@ namespace fegtb {
         return (i64)(p - dest);
     }
 }
-

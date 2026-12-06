@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -23,11 +22,10 @@
 #include "fegtbfile.h"
 #include "fegtbkey.h"
 
-#include "../base/funcs.h"
+#include "base/comm.h"
 
 using namespace fegtb;
-using namespace bslib;
-
+using namespace banksia;
 
 
 #ifdef _FELICITY_XQ_
@@ -43,8 +41,7 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
         switch (ch) {
             case 'r':
             case 'c':
-            case 'n':
-            {
+            case 'n': {
                 EgtbIdx egtbIdx;
                 if (name[i + 1] != ch) {
                     egtbIdx = atkCnt > 0 ? EGTB_IDX_R_FULL : EGTB_IDX_R_HALF;
@@ -52,8 +49,8 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
                     i++;
                     egtbIdx = atkCnt > 0 ? EGTB_IDX_RR_FULL : EGTB_IDX_RR_HALF;
                 }
-                
-                auto d = static_cast<int>(Funcs::charactorToPieceType(ch)) - ROOK;
+
+                auto d = static_cast<int>(XqBoard::xqCharactorToPieceType(ch)) - ROOKXQ;
                 egtbIdxArray[k].idx = EgtbIdx(egtbIdx + d);
                 egtbIdxArray[k].side = side;
                 atkCnt++;
@@ -84,13 +81,12 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
             case 'b':
                 break;
 
-            case 'k':
-            {
+            case 'k': {
                 sd = i == 0 ? W : B;
                 side = static_cast<Side>(sd);
 
                 auto a = 0, e = 0;
-                for(auto j = i + 1; j < name.length(); j++) {
+                for (auto j = i + 1; static_cast<size_t>(j) < name.length(); j++) {
                     char ch = name[j];
                     if (ch == 'k') {
                         break;
@@ -114,29 +110,29 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
                         }
                         break;
                     case 2:
-                            if (a == 0) {
-                                egtbIdxArray[k].idx = EGTB_IDX_DBB;
-                            } else if (a == 1) {
-                                egtbIdxArray[k].idx = EGTB_IDX_DAB;
-                            } else {
-                                egtbIdxArray[k].idx = EGTB_IDX_DAA;
-                            }
+                        if (a == 0) {
+                            egtbIdxArray[k].idx = EGTB_IDX_DBB;
+                        } else if (a == 1) {
+                            egtbIdxArray[k].idx = EGTB_IDX_DAB;
+                        } else {
+                            egtbIdxArray[k].idx = EGTB_IDX_DAA;
+                        }
                         break;
                     case 3:
-                            if (a==1) {
-                                egtbIdxArray[k].idx = EGTB_IDX_DABB;
-                            } else {
-                                egtbIdxArray[k].idx = EGTB_IDX_DAAB;
-                            }
+                        if (a == 1) {
+                            egtbIdxArray[k].idx = EGTB_IDX_DABB;
+                        } else {
+                            egtbIdxArray[k].idx = EGTB_IDX_DAAB;
+                        }
                         break;
                     case 4:
                         egtbIdxArray[k].idx = EGTB_IDX_DAABB;
                         break;
-                        
+
                     default:
                         assert(false);
                 }
-                
+
                 egtbIdxArray[k++].side = side;
                 break;
             }
@@ -151,8 +147,8 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
     assert(k >= 2);
     egtbIdxArray[k].idx = EGTB_IDX_NONE;
     egtbIdxArray[k].side = Side::none;
-    
-    
+
+
     /// pieceCount, size
     if (pieceCount) {
         memset(pieceCount, 0, sizeof(int) * 2 * 10);
@@ -163,7 +159,7 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
     for (auto i = 0; i < k; i++) {
         auto a = egtbIdxArray[i].idx;
         assert(a != EGTB_IDX_NONE);
-        
+
         auto pieceCountSd = egtbIdxArray[i].side == Side::white ? 10 : 0;
         auto pieceType = PieceType::empty;
 
@@ -180,7 +176,8 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
 
             case EGTB_IDX_DAA:
                 h = EGTB_SIZE_KAA;
-                pieceType = PieceType::advisor; cnt = 2;
+                pieceType = PieceType::advisor;
+                cnt = 2;
                 break;
 
             case EGTB_IDX_DB:
@@ -190,7 +187,8 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
 
             case EGTB_IDX_DBB:
                 h = EGTB_SIZE_KEE;
-                pieceType = PieceType::elephant; cnt = 2;
+                pieceType = PieceType::elephant;
+                cnt = 2;
                 break;
 
             case EGTB_IDX_DAB:
@@ -211,7 +209,8 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
 
             case EGTB_IDX_DAAB:
                 h = EGTB_SIZE_KAAE;
-                pieceType = PieceType::advisor; cnt = 2;
+                pieceType = PieceType::advisor;
+                cnt = 2;
                 if (pieceCount) {
                     pieceCount[pieceCountSd + ELEPHANT] = 1;
                 }
@@ -219,7 +218,8 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
 
             case EGTB_IDX_DAABB:
                 h = EGTB_SIZE_KAAEE;
-                pieceType = PieceType::advisor; cnt = 2;
+                pieceType = PieceType::advisor;
+                cnt = 2;
                 if (pieceCount) {
                     pieceCount[pieceCountSd + ELEPHANT] = 2;
                 }
@@ -267,46 +267,55 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
 
             case EGTB_IDX_RR_HALF:
                 h = EGTB_SIZE_XX_HALF;
-                pieceType = PieceType::rook; cnt = 2;
+                pieceType = PieceType::rook;
+                cnt = 2;
                 break;
 
             case EGTB_IDX_RR_FULL:
                 h = EGTB_SIZE_XX;
-                pieceType = PieceType::rook; cnt = 2;
+                pieceType = PieceType::rook;
+                cnt = 2;
                 break;
 
             case EGTB_IDX_CC_HALF:
                 h = EGTB_SIZE_XX_HALF;
-                pieceType = PieceType::cannon; cnt = 2;
+                pieceType = PieceType::cannon;
+                cnt = 2;
                 break;
-                
+
             case EGTB_IDX_CC_FULL:
                 h = EGTB_SIZE_XX;
-                pieceType = PieceType::cannon; cnt = 2;
+                pieceType = PieceType::cannon;
+                cnt = 2;
                 break;
 
             case EGTB_IDX_NN_HALF:
                 h = EGTB_SIZE_XX_HALF;
-                pieceType = PieceType::horse; cnt = 2;
+                pieceType = PieceType::horse;
+                cnt = 2;
                 break;
             case EGTB_IDX_NN_FULL:
                 h = EGTB_SIZE_XX;
-                pieceType = PieceType::horse; cnt = 2;
+                pieceType = PieceType::horse;
+                cnt = 2;
                 break;
 
             case EGTB_IDX_PP_HALF:
                 h = EGTB_SIZE_PP_HALF;
-                pieceType = PieceType::pawn; cnt = 2;
+                pieceType = PieceType::pawn;
+                cnt = 2;
                 break;
 
             case EGTB_IDX_PP_FULL:
                 h = EGTB_SIZE_PP;
-                pieceType = PieceType::pawn; cnt = 2;
+                pieceType = PieceType::pawn;
+                cnt = 2;
                 break;
 
             case EGTB_IDX_PPP_HALF:
                 h = EGTB_SIZE_PPP_HALF;
-                pieceType = PieceType::pawn; cnt = 3;
+                pieceType = PieceType::pawn;
+                cnt = 3;
                 break;
 
             default:
@@ -325,16 +334,17 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
     }
 
     if (order != 0) {
-        const int orderArray[] = { order & 0x7, (order >> 3) & 0x7, (order >> 6) & 0x7, (order >> 9) & 0x7, (order >> 12) & 0x7 };
+        const int orderArray[] = { order & 0x7, (order >> 3) & 0x7, (order >> 6) & 0x7, (order >> 9) & 0x7,
+                                   (order >> 12) & 0x7 };
         EgtbIdxRecord tmpArr[10];
         memcpy(tmpArr, egtbIdxArray, k * sizeof(EgtbIdxRecord));
-        for(auto i = 0; i < k; i++) {
+        for (auto i = 0; i < k; i++) {
             auto x = orderArray[i];
             egtbIdxArray[x] = tmpArr[i];
         }
     }
 
-    for(auto i = 0; i < k; i++) {
+    for (auto i = 0; i < k; i++) {
         egtbIdxArray[i].mult = 1;
         for (auto j = i + 1; j < k; j++) {
             egtbIdxArray[i].mult *= (i64)egtbIdxArray[j].factor;
@@ -346,27 +356,38 @@ u64 EgtbFile::parseAttr(const std::string& name, EgtbIdxRecord* egtbIdxArray, in
 }
 
 
+/// See the end of setupBoard. A template, so the call is checked only for a board that has the counters
+/// (a discarded `if constexpr` branch outside a template is still checked by MSVC)
+template <class B>
+static void syncBoardCounters(B& b)
+{
+    if constexpr (requires { b.setupPieceCount(); b.setupCapturedCount(); }) {
+        b.setupPieceCount();
+        b.setupCapturedCount();
+    }
+}
+
 bool EgtbFile::setupBoard(EgtbBoard& board, i64 idx, FlipMode flipMode, Side firstsider) const
 {
     board.reset();
-    
+
     i64 rest = idx;
-    
-    for(auto i = 0; ; i++) {
+
+    for (auto i = 0;; i++) {
         assert(i < 16);
         auto rec = egtbIdxArray[i];
         if (rec.idx == EGTB_IDX_NONE) {
             break;
         }
-        
+
         auto side = rec.side;
         if (firstsider == Side::black) {
-            side = getXSide(side);
+            side = BoardCore::getXSide(side);
         }
-        
+
         auto key = int(rest / rec.mult);
         rest = rest % rec.mult;
-        
+
         switch (rec.idx) {
             case EGTB_IDX_DK:
             case EGTB_IDX_DA:
@@ -376,33 +397,30 @@ bool EgtbFile::setupBoard(EgtbBoard& board, i64 idx, FlipMode flipMode, Side fir
             case EGTB_IDX_DAB:
             case EGTB_IDX_DAAB:
             case EGTB_IDX_DABB:
-            case EGTB_IDX_DAABB:
-            {
+            case EGTB_IDX_DAABB: {
                 if (!egtbKey.setupBoard_defence(board, rec.idx, key, side, flipMode)) {
                     return false;
                 }
                 break;
             }
-                
+
             case EGTB_IDX_R_HALF:
             case EGTB_IDX_C_HALF:
             case EGTB_IDX_N_HALF:
             case EGTB_IDX_P_HALF:
-                
+
             case EGTB_IDX_R_FULL:
             case EGTB_IDX_C_FULL:
             case EGTB_IDX_N_FULL:
-            case EGTB_IDX_P_FULL:
-            {
+            case EGTB_IDX_P_FULL: {
                 if (!egtbKey.setupBoard_oneStrongPiece(board, rec.idx, key, side, flipMode)) {
                     return false;
                 }
                 break;
             }
-                
+
                 /// WARNING: not yet 3 strong pieces
-            default:
-            {
+            default: {
                 if (!egtbKey.setupBoard_twoStrongPieces(board, rec.idx, key, side, flipMode)) {
                     return false;
                 }
@@ -410,8 +428,14 @@ bool EgtbFile::setupBoard(EgtbBoard& board, i64 idx, FlipMode flipMode, Side fir
             }
         }
     }
-    
+
     board.flip(flipMode);
+
+    /// The pieces are placed one by one, not through setFen. Some board classes (the XqBoard of Banksia) keep
+    /// piece and captured counters that their isValid() checks (each side's pieces on the board plus
+    /// captured = 16), so without them every board from here would be "invalid" there. Felicity's own XqBoard
+    /// has no such counters: this is compiled out there, and the generator pays nothing
+    syncBoardCounters(board);
     return true;
 }
 
@@ -420,9 +444,7 @@ bool EgtbFile::showBoard(const std::string& msg, i64 idx, Side side, FlipMode fl
 {
     EgtbBoard board;
     if (setupBoard(board, idx, flipMode, side)) {
-        //        board.setFenComplete();
-        board.printOut(msg + " idx: " + std::to_string(idx)
-                       + ", side: " + Funcs::side2String(side, false));
+        board.printOut(msg + " idx: " + std::to_string(idx) + ", side: " + side2String(side, false));
         return true;
     }
     return false;

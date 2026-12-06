@@ -1,8 +1,7 @@
-/**
+/*
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -15,22 +14,82 @@
  copies or substantial portions of the Software.
  */
 
+/*
+ A simplified copy of Banksia's src/base/base.cpp. See base/base.h.
+ */
+
 #include <chrono>
-#include <map>
-#include <sstream>
 #include <iostream>
 
 #include "base.h"
 
-#include "funcs.h"
+using namespace banksia;
 
-using namespace bslib;
-
-
-Piece Piece::emptyPiece(PieceType::empty, Side::none);
+Piece Piece::emptyPiece(0, Side::none);
 Move Move::illegalMove(-1, -1);
 MoveFull MoveFull::illegalMove(-1, -1);
 
+void BoardData::pieceList_setupAll()
+{
+    pieceList_reset((int*)pieceList);
+
+    for (auto i = 0; i < BOARD_SZ; ++i) {
+        auto p = _getPiece(i);
+        _setPiece(i, p);
+    }
+}
+
+void BoardData::pieceList_reset(int* pieceList)
+{
+    for (auto i = 0; i < 16; i++) {
+        pieceList[i] = pieceList[16 + i] = -1;
+    }
+}
+
+bool BoardData::pieceList_setEmpty(int* pieceList, int pos)
+{
+    for (auto sd = 0; sd < 2; sd++) {
+        if (pieceList_setEmpty(pieceList, pos, sd)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool BoardData::pieceList_setEmpty(int* pieceList, int pos, int sd)
+{
+    int d = sd == 0 ? 0 : 16;
+    for (auto i = 0; i < 16; i++) {
+        if (pieceList[i + d] == pos) {
+            pieceList[i + d] = -1;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool BoardData::pieceList_isDraw() const
+{
+    return pieceList_isDraw((const int*)pieceList);
+}
+
+
+bool BoardData::pieceList_hasPos(const int* pieceList, int pos)
+{
+    for (auto i = 0; i < 16; i++) {
+        if (pieceList[i] == pos || pieceList[i + 16] == pos) return true;
+    }
+    return false;
+}
+
+bool BoardData::pieceList_hasPos(const int* pieceList, int pos, Side side)
+{
+    for (auto i = 0, d = side == Side::black ? 0 : 16; i < 16; i++) {
+        if (pieceList[i + d] == pos) return true;
+    }
+    return false;
+}
 
 bool BoardCore::fromOriginPosition() const
 {
@@ -44,534 +103,280 @@ std::string BoardCore::getStartingFen() const
 
 std::string BoardCore::getFen(bool enpassantLegal) const
 {
-    auto k = std::max<int>(fullMoveCnt, (int)(histList.size() + 1) / 2);
+    auto k = std::max<int>(fen_fullMoveCnt, (histList.size() + 1) / 2);
     return getFen(enpassantLegal, quietCnt / 2, k);
 }
 
-
-MoveFull BoardCore::createFullMove(int from, int dest, PieceType promotion) const
+MoveFull BoardCore::createFullMove(int from, int dest, int promotion) const
 {
     MoveFull move(from, dest, promotion);
     if (isPositionValid(from)) {
-        move.piece = getPiece(from);
+        move.piece = _getPiece(from);
     }
     return move;
 }
 
-void BoardCore::newGame(std::string fen)
+bool BoardCore::newGame(std::string fen)
 {
     histList.clear();
-    setFen(fen);
+    auto goodFen = _setFen(fen);
+    return goodFen && isValid();
 }
 
-#ifdef _FELICITY_XQ_
+void BoardCore::_setFen_basic_2ndpart(const std::vector<std::string>& vec)
+{
+    /// White to move is the convention when a position is given without a turn.
+    side = Side::white;
+    if (vec.size() >= 2) {
+        auto str = vec.at(1);
+        side = str.length() > 0 && str.at(0) == 'w' ? Side::white : Side::black;
+    }
+
+    /// Half move
+    quietCnt = 0;
+    if (vec.size() >= 5) {
+        /// half move
+        auto str = vec.at(4);
+        try {
+            auto k = std::stoi(str);
+            if (k >= 0 && k <= 60) {
+                quietCnt = k * 2;
+                if (side == Side::black) quietCnt++;
+            }
+        } catch (const std::exception&) {
+        }
+    }
+    fen_quietCnt = quietCnt;
+
+    /// full move
+    fen_fullMoveCnt = 1;
+    if (vec.size() >= 6) {
+        try {
+            auto str = vec.at(5);
+            auto k = std::stoi(str);
+            if (k >= 1 && k <= 2000) {
+                fen_fullMoveCnt = k;
+            }
+        } catch (const std::exception&) {
+        }
+    }
+}
+
 void BoardCore::setupPieceIndexes()
 {
-    int idxs[] = { 0, 0};
-    for(auto && piece : pieces) {
+    int idxs[] = { 0, 0 };
+    for (auto&& piece : pieces) {
         if (piece.isEmpty()) continue;
         piece.idx = idxs[static_cast<int>(piece.side)]++;
     }
 }
-#endif
 
-void BoardCore::setFenComplete()
+bool BoardCore::isLegalMove(int from, int dest, int promotion)
 {
-#ifdef _FELICITY_XQ_
-    setupPieceIndexes();
-#endif
-
-    setupPieceCount();
-
-#ifdef _FELICITY_USE_HASH_
-    setupHashKey();
-    assert(isHashKeyValid());
-#endif
-    
-
-}
-
-int BoardCore::attackerCnt() const
-{
-    auto cnt = 0;
-    
-#ifdef _FELICITY_CHESS_
-    auto fromPiece = PieceType::queen;
-#else
-    auto fromPiece = PieceType::rook;
-#endif
-    
-    for(auto && piece : pieces) {
-        if (piece.type >= fromPiece) cnt++;
-    }
-    return cnt;
-}
-
-bool BoardCore::hasAttackers() const
-{
-#ifdef _FELICITY_CHESS_
-    auto i = 1; /// from Queen - ignored King
-#else
-    auto i = 5; /// from Rook, ignored King, 2 Avisors, 2 Elephants
-#endif
-
-    for (; i < 16; ++i) {
-        if (pieceList[0][i] >= 0 || pieceList[1][i] >= 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-
-bool BoardCore::isLegalMove(int from, int dest, PieceType promotion)
-{
-    auto piece = getPiece(from), cap = getPiece(dest);
-
-    if (piece.isEmpty()
-        || piece.side != side
-        || (piece.side == cap.side && (variant != ChessVariant::chess960 || piece.type != PieceType::king || cap.type != PieceType::rook))
-        || (promotion > PieceType::king && !Move::isValidPromotion(promotion))) {
+    if (!MoveFull::isValid(from, dest)) {
         return false;
     }
-    
+
+    auto piece = _getPiece(from), cap = _getPiece(dest);
+
+    if (piece.isEmpty() || piece.side != side || piece.side == cap.side
+        || (promotion > KING && !Move::isValidPromotion(promotion))) {
+        return false;
+    }
+
     std::vector<MoveFull> moveList;
-    genLegal(moveList, piece.side, from, dest, promotion);
+    _genLegal(moveList, piece.side, from, dest, promotion);
     return !moveList.empty();
 }
 
-void BoardCore::genLegalOnly(std::vector<MoveFull>& moveList, Side attackerSide)
+void BoardCore::_genLegalOnly(std::vector<MoveFull>& moveList, Side attackerSide)
 {
+    _gen(moveList, attackerSide);
+
+    std::vector<MoveFull> moves;
     Hist hist;
-    for (auto && move : gen(attackerSide)) {
-        make(move, hist);
-        if (!isIncheck(attackerSide)) {
-            moveList.push_back(move);
-        }
-        takeBack(hist);
-    }
-}
-
-void BoardCore::genLegal(std::vector<MoveFull>& moves, Side side, int from, int dest, PieceType promotion)
-{
-    Hist hist;
-
-    auto isChess = Funcs::isChessFamily(variant);
-
-    for (auto && move : gen(side)) {
-        
-        if ((from >= 0 && move.from != from)
-            || (dest >= 0 && move.dest != dest)
-            || (isChess && promotion > PieceType::king && promotion != move.promotion)
-            ) {
-            continue;
-        }
-        
-        make(move, hist);
-        if (!isIncheck(side)) {
+    for (auto&& move : moveList) {
+        _make(move, hist);
+        if (!_isIncheck(attackerSide)) {
             moves.push_back(move);
         }
-        takeBack(hist);
+        _takeBack(hist);
+    }
+    moveList = moves;
+}
+
+void BoardCore::_genLegal(std::vector<MoveFull>& moves, Side side, int from, int dest, int promotion)
+{
+    std::vector<MoveFull> moveList;
+    _gen(moveList, side);
+
+    Hist hist;
+
+    auto matchPromotion = movesCarryPromotion();
+
+    for (auto&& move : moveList) {
+        if ((from >= 0 && move.from != from) || (dest >= 0 && move.dest != dest)
+            || (matchPromotion && promotion > KING && promotion != move.promotion)) {
+            continue;
+        }
+
+        _make(move, hist);
+        if (!_isIncheck(side)) {
+            moves.push_back(move);
+        }
+        _takeBack(hist);
     }
 }
 
+/// The King is always the first item of the piece list of a side
 int BoardCore::findKing(Side side) const
 {
-    auto sd = static_cast<int>(side);
-    auto kingpos = pieceList[sd][0];
-    assert(kingpos >= 0 && kingpos < BOARD_SZ && pieces[kingpos] == Piece(PieceType::king, side));
-    return kingpos;
+    auto pos = pieceList[static_cast<int>(side)][0];
+    assert(pos < 0 || _isPiece(pos, KING, side));
+    return pos;
 }
 
-#ifdef _FELICITY_USE_HASH_
-extern uint64_t zobristWhite;
-#endif
-
-void BoardCore::flipSide()
-{
-    side = xSide(side);
-
-#ifdef _FELICITY_USE_HASH_
-    hashKey ^= zobristWhite;
-    assert(isHashKeyValid());
-#endif
-}
-
-void BoardCore::make(const MoveFull& move)
+void BoardCore::_make(const MoveFull& move)
 {
     Hist hist;
-    make(move, hist);
+    _make(move, hist);
     histList.push_back(hist);
-    
+
     flipSide();
 }
 
-void BoardCore::takeBack()
+void BoardCore::_takeBack()
 {
-    if (!histList.empty()) {
-        auto hist = histList.back();
-        histList.pop_back();
-        takeBack(hist);
-        side = xSide(side);
+    if (histList.empty()) {
+        return;
     }
+
+    auto hist = histList.back();
+    histList.pop_back();
+
+    _takeBack(hist);
+    side = xSide(side);
 }
 
 Move BoardCore::flip(const Move& move, FlipMode flipMode) const
 {
     auto m = move;
-    m.from = int8_t(Funcs::flip(m.from, flipMode));
-    m.dest = int8_t(Funcs::flip(m.dest, flipMode));
+    m.from = int8_t(flip(m.from, flipMode));
+    m.dest = int8_t(flip(m.dest, flipMode));
     return m;
 }
 
 MoveFull BoardCore::flip(const MoveFull& move, FlipMode flipMode) const
 {
     auto m = move;
-    m.from = int8_t(Funcs::flip(m.from, flipMode));
-    m.dest = int8_t(Funcs::flip(m.dest, flipMode));
+    m.from = int8_t(flip(m.from, flipMode));
+    m.dest = int8_t(flip(m.dest, flipMode));
     return m;
 }
 
-void BoardCore::printOut(const std::string& msg) const
-{
-    if (!msg.empty()) {
-        std::cout << msg << std::endl;
-    }
-    std::cout << toString() << std::endl;
-}
 
-std::string BoardCore::toString(const Hist& hist) const
-{
-    return toString_coordinate(hist.move);
-}
-
-std::string BoardCore::toString_coordinate(const MoveFull& move) const
-{
-    return toString(move);
-}
-
-
+/// Flip the board (without the move history, which Banksia replays).
+/// A xiangqi vertical flip or rotation also swaps the colours and the side to move,
+/// thus the flipped position is the same game.
 void BoardCore::flip(FlipMode flipMode)
 {
-    switch (flipMode) {
-        case FlipMode::none:
-            return;
-        case FlipMode::horizontal: {
-            pieceList_reset((int *)pieceList);
-            auto mr = rankCount();
-#ifdef _FELICITY_CHESS_
-            auto halfc = 4;
-#else
-            auto halfc = 5;
-#endif
-            for(auto r = 0; r < mr; r++) {
-                auto pos = r * columnCount();
-                for(auto f = 0; f < halfc; f++) {
-                    auto pos0 = pos + f, pos1 = pos + columnCount() - 1 - f;
-                    auto piece0 = pieces[pos0];
-                    auto piece1 = pieces[pos1];
-                    
-                    if (piece0.isEmpty() && piece1.isEmpty()) {
-                        continue;
-                    }
-//                    if (piece0.type == PieceType::king || piece1.type == PieceType::king) {
-//                        printOut();
-//                    }
-                    setPiece(pos1, piece0);
+    if (flipMode == FlipMode::none) {
+        return;
+    }
 
-                    if (pos0 != pos1) {
-                        setPiece(pos0, piece1);
-                    }
-                }
+    histList.clear();
+
+    /// Banksia swaps every square of the board and then rebuilds the piece list square by square
+    /// (pieceList_setupAll + setupPieceIndexes). The generator flips a board for almost every
+    /// position, so this moves only the pieces of the piece list (an endgame has a few) and
+    /// rebuilds the list in square order, which gives exactly the same piece list and indexes.
+    /// flip(pos, flipMode) of the subclass maps the squares, so it serves all flip modes.
+    struct Item {
+        int pos;
+        Piece piece;
+    };
+    Item items[32];
+    auto n = 0;
+
+    /// a vertical flip or a rotation of a xiangqi board also swaps the sides
+    auto changeSide = flipSwapsSides() && (flipMode == FlipMode::vertical || flipMode == FlipMode::rotate);
+
+    for (auto sd = 0; sd < 2; sd++) {
+        for (auto i = 0; i < 16; i++) {
+            auto pos = pieceList[sd][i];
+            if (pos < 0) {
+                continue;
             }
-            assert(pieceList[0][0] >= 0 && pieceList[1][0] >= 0);
-            return;
-        }
-
-        case FlipMode::vertical:
-        case FlipMode::rotate: {
-            pieceList_reset((int *)pieceList);
-            auto halfsz = size() / 2;
-            auto mr = size() / columnCount();
-            for(auto r0 = 0; r0 < halfsz; r0++) {
-                auto r1 = flipMode == FlipMode::vertical ? (mr - 1 - r0 / columnCount()) * columnCount() + r0 % columnCount() : size() - 1 - r0;
-
-                auto piece0 = pieces[r0];
-                auto piece1 = pieces[r1];
-
-#ifdef _FELICITY_XQ_
-                if (!piece0.isEmpty()) {
-                    piece0.side = xSide(piece0.side);
-                }
-                if (!piece1.isEmpty()) {
-                    piece1.side = xSide(piece1.side);
-                }
-#endif
-
-                setPiece(r0, piece1);
-                setPiece(r1, piece0);
-
+            assert(!pieces[pos].isEmpty());
+            auto piece = pieces[pos];
+            pieces[pos].setEmpty();
+            if (changeSide) {
+                piece.side = xSide(piece.side);
             }
-            
-            side = xSide(side);
-            setupPieceCount();
-            return;
+
+            /// insertion sort by the new square
+            auto newPos = flip(pos, flipMode);
+            auto k = n++;
+            for (; k > 0 && items[k - 1].pos > newPos; k--) {
+                items[k] = items[k - 1];
+            }
+            items[k] = { newPos, piece };
         }
-        default:
-            assert(false);
+    }
+
+    pieceList_reset((int*)pieceList);
+    int idxs[] = { 0, 0 };
+    for (auto k = 0; k < n; k++) {
+        auto& item = items[k];
+        item.piece.idx = idxs[static_cast<int>(item.piece.side)]++;
+        pieces[item.pos] = item.piece;
+        pieceList_setPiece((int*)pieceList, item.pos, item.piece.type, item.piece.side);
+    }
+
+    if (changeSide) {
+        side = xSide(side);
     }
 }
 
-void BoardCore::flipPieceColors()
-{
-    for(auto && piece : pieces) {
-        if (piece.isEmpty()) {
-            continue;
-        }
-
-        piece.side = xSide(piece.side);
-    }
-
-    side = xSide(side);
-    setupPieceCount();
-}
-
-bool BoardCore::sameContent(BoardCore* board) const
-{
-    auto same = false;
-    if (board &&
-            variant == board->variant &&
-            histList.size() == board->histList.size() &&
-            getStartingFen() == board->getStartingFen()) {
-        same = true;
-        for(size_t i = 0; i < board->histList.size(); i++) {
-            auto hist0 = histList.at(i);
-            auto hist1 = board->histList.at(i);
-            if (hist0.move != hist1.move) {
-                same = false;
-                break;
-            }
-        }
-    }
-    return same;
-}
-
-
-uint64_t BoardCore::perft(int depth, int ply)
+u64 BoardCore::perft(int depth, int ply)
 {
     if (depth == 0) return 1;
 
-    uint64_t nodes = 0;
+    u64 nodes = 0;
 
     std::chrono::milliseconds::rep start = 0;
 
     if (ply == 0) {
-        start = Funcs::now();
+        start = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
     }
 
-    Hist hist;
     auto theSide = side;
-    for(auto move : gen(side)) {
-        make(move);
-        if (!isIncheck(theSide)) {
+    Hist hist;
+    for (auto&& move : _gen(side)) {
+        _make(move, hist);
+        if (!_isIncheck(theSide)) {
+            side = xSide(side);
             auto n = perft(depth - 1, ply + 1);
+            side = theSide;
             nodes += n;
 
             if (ply == 0) {
                 std::cout << toString_coordinate(move) << ": " << n << std::endl;
             }
         }
-        takeBack();
+        _takeBack(hist);
     }
 
     if (ply == 0) {
-        auto elapsed = Funcs::now() - start;
-        std::cout << "\nPerft depth   : " << depth
-                  << "\nNodes         : " << nodes
-                  << "\nElapsed (ms)  : " << elapsed
-                  << "\nNodes/second  : " << nodes * 1000 / (elapsed + 1)
-//                  << "\nincheckCnt    : " << incheckCnt
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count()
+                       - start;
+        std::cout << "\nPerft depth   : " << depth << "\nNodes         : " << nodes
+                  << "\nElapsed (ms)  : " << elapsed << "\nNodes/second  : " << nodes * 1000 / (elapsed + 1)
                   << std::endl;
     }
     return nodes;
 }
-
-
-void BoardCore::pieceList_reset(int *pieceList) {
-    for(auto i = 0; i < 16; i++) {
-        pieceList[i] = pieceList[16 + i] = -1;
-    }
-}
-
-bool BoardCore::pieceList_setEmpty(int *pieceList, int pos) {
-    for (auto sd = 0; sd < 2; sd ++) {
-        if (pieceList_setEmpty(pieceList, pos, sd)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool BoardCore::pieceList_setEmpty(int *pieceList, int pos, int sd) {
-    int d = sd == 0 ? 0 : 16;
-    for(auto i = 0; i < 16; i++) {
-        if (pieceList[i + d] == pos) {
-            pieceList[i + d] = -1;
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool BoardCore::pieceList_isThereAttacker(const int *pieceList) {
-#ifdef _FELICITY_CHESS_
-    auto from = 1;   /// ignored King
-#else
-    auto from = 5;   /// ignored King, Advisors, Elephants
-#endif
-    
-    for(auto i = from; i < 16; i ++) {
-        if (pieceList[i] >= 0 || pieceList[i + 16] >= 0) return true;
-    }
-    return false;
-}
-
-bool BoardCore::pieceList_isThereAttacker() const
-{
-    return pieceList_isThereAttacker((const int*) pieceList);
-}
-
-bool BoardCore::pieceList_isDraw() const
-{
-    return pieceList_isDraw((const int*) pieceList);
-}
-    
-/// Check mate, 50 moves rule
-Result BoardCore::rule()
-{
-    Result result;
-
-    /// 50 moves
-    if (quietCnt >= 50 * 2) {
-        result.result = GameResultType::draw;
-        result.reason = ReasonType::fiftymoves;
-        return result;
-    }
-
-    /// Mated or stalemate
-    auto haveLegalMove = false;
-
-#ifdef _FELICITY_USE_HASH_
-    assert(isHashKeyValid());
-#endif
-    
-    for(auto && move : gen(side)) {
-        Hist hist;
-        make(move, hist);
-        haveLegalMove = !isIncheck(side);
-        takeBack(hist);
-        if (haveLegalMove) break;
-    }
-
-    if (!haveLegalMove) {
-        if (isIncheck(side)) {
-            result.result = side == Side::white ? GameResultType::loss : GameResultType::win;
-            result.reason = ReasonType::mate;
-        } else {
-#if _FELICITY_CHESS_
-            result.result = GameResultType::draw;
-#else
-            result.result = side == Side::white ? GameResultType::loss : GameResultType::win;
-#endif
-            result.reason = ReasonType::stalemate;
-        }
-//        return result;
-    }
-
-//    if (quietCnt < repetitionThreatHold * 4) {
-//        return result;
-//    }
-//
-//    auto cnt = 0;
-//    auto i = int(histList.size()), k = i - quietCnt;
-//    for(i -= 2; i >= 0 && i >= k; i -= 2) {
-//        auto hist = histList.at(i);
-//        if (hist.hashKey == hashKey) {
-//            cnt++;
-//            if (cnt >= repetitionThreatHold) {
-//                auto repeatLen = int(histList.size()) - i;
-//                //result = XqChaseJudge::evaluate(*this, repeatLen);
-//                return ruleRepetition(repeatLen);
-//            }
-//        }
-//    }
-
-    return result;
-}
-
-
-#ifdef _FELICITY_USE_HASH_
-uint64_t zobristWhite = 0, zobristTable[16][BOARD_SZ];
-
-uint64_t rand64() {
-    const uint64_t z = 0x9FB21C651E98DF25;
-    static uint64_t state = 1;
-
-    auto n = state;
-    state++;
-
-    n ^= ((n << 49) | (n >> 15)) ^ ((n << 24) | (n >> 40));
-    n *= z;
-    n ^= n >> 35;
-    n *= z;
-    n ^= n >> 28;
-
-    return n;
-
-}
-
-uint64_t BoardData::xorHashKey(int pos) const
-{
-    assert(isPositionValid(pos));
-    auto piece = pieces[pos]; assert(!piece.isEmpty());
-    
-    auto p = static_cast<int>(piece.type)
-    + static_cast<int>(piece.side) * static_cast<int>(PieceType::pawn);
-    return zobristTable[p][pos];
-}
-
-uint64_t BoardData::initHashKey() const {
-    if (zobristWhite == 0) {
-        zobristWhite = rand64();
-        
-        for(auto p = 0; p < 16; p++) {
-            for(auto i = 0; i < BOARD_SZ; i++) {
-                zobristTable[p][i] = rand64();
-            }
-        }
-    }
-    
-    uint64_t key = 0;
-    for(int i = 0; i < BOARD_SZ; i++) {
-        if (!pieces[i].isEmpty()) {
-            key ^= xorHashKey(i);
-        }
-    }
-
-    if (side == Side::white) {
-        key ^= zobristWhite;
-    }
-    return key;
-}
-
-bool BoardData::isHashKeyValid() {
-    auto hk = initHashKey();
-    if (hashKey == hk) {
-        return true;
-    }
-    std::cout << "BoardCore::isHashKeyValid, hashKey:" << hashKey << ", hk: " << hk << std::endl;
-    return false;
-}
-
-#endif

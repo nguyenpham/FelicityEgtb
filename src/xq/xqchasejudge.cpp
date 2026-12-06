@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -24,8 +23,7 @@
 
 #include "xqchasejudge.h"
 
-#include "../base/funcs.h"
-#include "../base/types.h"
+#include "base/comm.h"
 
 #ifdef _FELICITY_XQ_
 
@@ -34,9 +32,9 @@ extern bool debug_print;
 bool debug_print = false;
 #endif
 
-using namespace bslib;
+using namespace banksia;
 
-namespace bslib {
+namespace banksia {
 
 
 bool xqRepetitionFofeiteForLastMoveOnly = true;
@@ -65,10 +63,9 @@ Result XqChaseJudge::evaluate(XqBoard& board, int repeatLen) {
     assert(tmpBoard.isHashKeyValid());
 #endif
 
-    assert(r0.isNone() || r0.result == GameResultType::draw);
+    assert(r0.isNone() || r0.result == ResultType::draw);
 
     XqChaseJudge xqChaseJudge;
-//    auto r1 = xqChaseJudge.ruleRepetition(board, tmpBoard, repeatLen);
 
     auto r1 = xqChaseJudge.ruleRepetition2(board, repeatLen);
     auto r = r1.isNone() ? r0 : r1;
@@ -77,8 +74,8 @@ Result XqChaseJudge::evaluate(XqBoard& board, int repeatLen) {
     /// it means the opposite won and in turn
     /// otherwise, wait for him for one more move
     if (xqRepetitionFofeiteForLastMoveOnly &&
-        ((r.result == GameResultType::win && board.side == Side::black)
-        || (r.result == GameResultType::loss && board.side == Side::white))) {
+        ((r.result == ResultType::win && board.side == Side::black)
+        || (r.result == ResultType::loss && board.side == Side::white))) {
         return Result(); /// say nothing, wait for him for the next move
     }
 
@@ -101,7 +98,7 @@ bool XqChaseJudge::perpetual_check(const XqBoard& board, XqBoard& tmpBoard, int 
     /*
      * Go back to the first position of the repetition
      */
-    auto cnt = 1;
+    [[maybe_unused]] auto cnt = 1;
     int i = tmpBoard.getHistListSize() - 1;
     for (int j = 1; j < repeatLen; j++, i--) {
         tmpBoard.takeBack();
@@ -132,14 +129,14 @@ bool XqChaseJudge::perpetual_check(const XqBoard& board, XqBoard& tmpBoard, int 
                 /*
                  * Diagrams: 4
                  */
-                result = Result(GameResultType::draw, ReasonType::extracomment, "both players are pertually checking"); // (diagram: 4)");
+                result = Result(ResultType::draw, ReasonType::extracomment, "both players are pertually checking"); // (diagram: 4)");
                 return true;
             }
             /*
              * Diagrams: 1, 2, 3, 5
              */
             auto losssd = (status[0] & Checking_no) == 0 ? 1 : 0; // opposite side
-            result = Result(losssd == B ? GameResultType::win : GameResultType::loss,
+            result = Result(losssd == B ? ResultType::win : ResultType::loss,
                              ReasonType::extracomment,
                             "perpetual check"); // (diagrams: 1, 2, 3, 5)");
             return true;
@@ -148,7 +145,7 @@ bool XqChaseJudge::perpetual_check(const XqBoard& board, XqBoard& tmpBoard, int 
         /* One check, one idle
          * Diagrams: 6, 11, 12, 13, 14, 15, 16
          */
-        result = Result(GameResultType::draw, ReasonType::extracomment, "one check one idle"); // (diagrams: 6, 11, 12, 13, 14, 15, 16)");
+        result = Result(ResultType::draw, ReasonType::extracomment, "one check one idle"); // (diagrams: 6, 11, 12, 13, 14, 15, 16)");
         return (status[0] & Checking_yes) && (status[1] & Checking_yes);
     }
 
@@ -188,7 +185,7 @@ Result XqChaseJudge::ruleRepetition(const XqBoard& board, XqBoard& wBoard, int r
     /// start chasing by working side
     XqChaseList x1(wBoard, wSide);
     if (x1.isEmpty()) {
-        return Result(GameResultType::draw, ReasonType::repetition);
+        return Result(ResultType::draw, ReasonType::repetition);
     }
     
     atkVec[1].pair[1 - wSd] = x1;
@@ -292,12 +289,11 @@ Result XqChaseJudge::ruleRepetition2(const XqBoard& board, int repeatLen) {
 #endif
     
     assert(repeatLen >= 4 && static_cast<int>(board.getHistListSize()) >= repeatLen);
-//    assert(wBoard.getHistListSize() + repeatLen - 1 == board.getHistListSize());
     
     addingCnt = 0;
 
     if (!addBoard(wBoard, wBoard.side)) {
-        return Result(GameResultType::draw, ReasonType::repetition);
+        return Result(ResultType::draw, ReasonType::repetition);
     }
     
 #ifdef _DEBUG_PRINT_
@@ -313,126 +309,13 @@ Result XqChaseJudge::ruleRepetition2(const XqBoard& board, int repeatLen) {
 
     for(auto i = 1; i < repeatLen; i++) {
         wBoard.takeBack();
-//        wBoard.printOut("after a takeBack");
         if (!addBoard(wBoard, wBoard.side)) {
-            return Result(GameResultType::draw, ReasonType::repetition);
+            return Result(ResultType::draw, ReasonType::repetition);
         }
         
-//#ifdef _DEBUG_PRINT_
-//        if (debug_print) {
-//            std::cout << "addingCnt: " << addingCnt
-//            << "\nworkingPair[" << wSd << "]: " << workingPair.pair[wSd].toString()
-//            << "\nworkingPair[" << 1 - wSd     << "]: " << workingPair.pair[1 - wSd].toString() << std::endl;
-//        }
-//#endif
     }
     return evaluate2();
-    
 
-//    auto wSide = wBoard.side;
-//    auto wSd = static_cast<int>(wSide);
-//    auto oppSide = board.xSide(wSide);
-//    
-//    
-//    /*
-//     * Initialise data
-//     */
-//    atkVec = std::vector<XqChaseListPair>(repeatLen);
-//    chaseVec = std::vector<XqChaseListPair>(repeatLen);
-//    
-//    /// evasion/chase by opposite side
-//    XqChaseList x0(wBoard, oppSide);
-//    
-//    atkVec[0].pair[wSd] = x0;
-//    workingPair.pair[wSd] = x0;
-//    
-//    auto move = board.getMoveAt(wBoard.getHistListSize());
-//    wBoard.make(move);
-//    
-//    /// start chasing by working side
-//    XqChaseList x1(wBoard, wSide);
-//    if (x1.isEmpty()) {
-//        return Result(GameResultType::draw, ReasonType::repetition);
-//    }
-//    
-//    atkVec[1].pair[1 - wSd] = x1;
-//    workingPair.pair[1 - wSd] = x1;
-//    
-//#ifdef _DEBUG_PRINT_
-//    std::cout << "Start of workingPair[" << wSd << "]: " << workingPair.pair[wSd].toString() << std::endl;
-//    std::cout << "Start of workingPair[" << 1 - wSd     << "]: " << workingPair.pair[1 - wSd].toString() << std::endl;
-//    wBoard.printOut("Pos after the first move");
-//#endif
-//    
-//    std::swap(wSide, oppSide);
-//    wSd = 1 - wSd;
-//    
-//    /// Build up data
-//    for (auto x = 1; !workingPair.isEmpty(); x++) {
-//        
-//        /// sd is the side of victims
-//        for (auto sd = 1; sd >= 0; --sd) {
-//            if (!atkVec[x].pair[sd].isBuilt) {
-//                atkVec[x].pair[sd] = XqChaseList(wBoard, static_cast<Side>(1 - sd));
-//            }
-//            if (workingPair.pair[sd].list.empty()) {
-//                continue;
-//            }
-//            
-//            assert(workingPair.pair[sd].list.begin()->victim.side != workingPair.pair[sd].list.begin()->attacker.side);
-//            assert(workingPair.pair[sd].list.begin()->victim.side == static_cast<Side>(sd));
-//            
-//            if (wSd != sd) {
-//                workingPair.pair[sd].subtract(atkVec[x].pair[sd]);
-//                
-//#ifdef _DEBUG_PRINT_
-//                std::cout << "workingPair[" << sd << "] after - " << workingPair.pair[sd].toString() << std::endl;
-//#endif
-//                /// Store
-//                if (!workingPair.pair[sd].isEmpty()) {
-//                    chaseVec[x - 1].pair[sd] = workingPair.pair[sd];
-//                }
-//            } else
-//                if (x > 1) {
-//                    
-//                    auto listC = atkVec[x].pair[sd];
-//                    auto listB = atkVec[x-1].pair[sd];
-//                    
-//                    listC.subtract(listB);
-//                    listC.sameVictims(workingPair.pair[sd]);
-//                    
-//#ifdef _DEBUG_PRINT_
-//                    std::cout << "list B " << listB.toString() << std::endl;
-//                    std::cout << "list C = workingChaseList[" << sd << "] = " << listC.toString() << std::endl;
-//#endif
-//                    workingPair.pair[sd] = listC;
-//                    
-//                    if (!workingPair.pair[sd].isEmpty()) {
-//                        chaseVec[x].pair[sd] = workingPair.pair[sd];
-//                    }
-//                }
-//        } /// for (auto x
-//        
-//        auto l = wBoard.getHistListSize();
-//        if (l >= board.getHistListSize()) {
-//            break;
-//        }
-//        
-//        auto move = board.getMoveAt(l);
-//        wBoard.make(move);
-//        
-//        std::swap(wSide, oppSide);
-//        wSd = 1 - wSd;
-//    }
-//    
-//    assert(workingPair.pair[0].list.empty() || workingPair.pair[0].list.begin()->victim.side == Side::black);
-//    assert(workingPair.pair[1].list.empty() || workingPair.pair[1].list.begin()->victim.side == Side::white);
-//    
-//#ifdef _DEBUG_PRINT_
-//    std::cout << "Last 0 (black) " << workingPair.pair[0].toString() << std::endl;
-//    std::cout << "Last 1 (white) " << workingPair.pair[1].toString() << std::endl;
-//#endif
-    
     return evaluate();
 }
 
@@ -454,14 +337,14 @@ Result XqChaseJudge::evaluate() {
 
     /// one chase, one not chase
     if (scoreW != scoreB) {
-        return Result(scoreW > scoreB ? GameResultType::win : GameResultType::loss,
+        return Result(scoreW > scoreB ? ResultType::win : ResultType::loss,
                          ReasonType::perpetualchase);
     } else if (scoreB > 0) {
-        return Result(GameResultType::draw, ReasonType::bothperpetualchase);
+        return Result(ResultType::draw, ReasonType::bothperpetualchase);
     }
 
     /// if none chased, game is draw
-    return Result(GameResultType::draw, ReasonType::repetition);
+    return Result(ResultType::draw, ReasonType::repetition);
 }
 
 Result XqChaseJudge::evaluate2() {
@@ -481,19 +364,19 @@ Result XqChaseJudge::evaluate2() {
 
     /// one chase, one not chase
     if (scoreW != scoreB) {
-        return Result(scoreW < scoreB ? GameResultType::win : GameResultType::loss,
+        return Result(scoreW < scoreB ? ResultType::win : ResultType::loss,
                          ReasonType::perpetualchase);
     } else if (scoreB > 0) {
-        return Result(GameResultType::draw, ReasonType::bothperpetualchase);
+        return Result(ResultType::draw, ReasonType::bothperpetualchase);
     }
 
     /// if none chased, game is draw
-    return Result(GameResultType::draw, ReasonType::repetition);
+    return Result(ResultType::draw, ReasonType::repetition);
 }
 
 
 bool XqChaseJudge::areAllChasesLegal(int attackerSd) const {
-    for (auto x = 1; x < chaseVec.size(); ++x) {
+    for (auto x = 1; x < static_cast<int>(chaseVec.size()); ++x) {
         auto theList = &chaseVec[x].pair[attackerSd];
         if (!theList->isBuilt || theList->list.empty()) {
             continue;
@@ -522,10 +405,8 @@ bool XqChaseJudge::areAllChasesLegal(int attackerSd) const {
             auto r = theList->list[0];
             auto list = &atkVec[x].pair[1 - attackerSd];
             if (list->isBuilt && list->isThereAttack(r.victim.idx, r.attacker.idx)) { /// attack back from victim
-                /// comments.push_back("It is an exchange (diagrams: 51, 52, 101, 102, 103)");
                 return true;
             }
-            /// comments.push_back("It is not an exchange because piece of other side is blocked, pinned... (diagrams: 40, 53, 54, 55, 64, 65, 66)");
         }
     }
 
@@ -573,18 +454,12 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
     XqChaseList xx(board, side);
 
 
-    while (ac >= atkVec.size()) {
+    while (ac >= static_cast<int>(atkVec.size())) {
         atkVec.push_back(XqChaseListPair());
     }
 
-    atkVec[ac].pair[oSd] = xo;
-    atkVec[ac].pair[wSd] = xx;
-    
-//#ifdef _DEBUG_PRINT_
-//    std::cout   << "Side: " << Funcs::side2String(side, false) << ", addingCnt: " << std::to_string(addingCnt)
-//                << "\nxx: " << xx.toString()
-//                << "\nxo: " << xo.toString() << std::endl;
-//#endif
+    atkVec[ac].pair[oSd] = std::move(xo);   /// moved, not copied: not used again
+    atkVec[ac].pair[wSd] = std::move(xx);
 
     if (addingCnt < 2) {
         return true;
@@ -609,11 +484,8 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
             if (workingPair.pair[sd].list.empty()) {
                 continue;
             }
-            
-//            assert(workingPair.pair[sd].list.begin()->victim.side != workingPair.pair[sd].list.begin()->attacker.side);
-//            assert(workingPair.pair[sd].list.begin()->victim.side == static_cast<Side>(sd));
-            
-            while (i >= chaseVec.size()) {
+
+            while (i >= static_cast<int>(chaseVec.size())) {
                 chaseVec.push_back(XqChaseListPair());
             }
 
@@ -625,14 +497,10 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
                     std::cout << "workingPair[" << sd << "] after - " << workingPair.pair[sd].toString() << std::endl;
                 }
 #endif
-                /// Store for checking legal chases later
-                //if (!workingPair.pair[sd].isEmpty()) {
-                //    chaseVec[i - 1].pair[sd] = workingPair.pair[sd];
-                //}
                 chaseVec[i].pair[sd] = workingPair.pair[sd];
             } else { //if (i > 1) {
                 auto listC = atkVec[i].pair[sd];
-                auto listB = atkVec[i - 1].pair[sd];
+                const auto& listB = atkVec[i - 1].pair[sd];   /// only read: no copy
                 
                 listC.subtract(listB);
                 listC.sameVictims(workingPair.pair[sd]);
@@ -643,7 +511,7 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
                     std::cout << "list C = workingChaseList[" << sd << "] = " << listC.toString() << std::endl;
                 }
 #endif
-                workingPair.pair[sd] = listC;
+                workingPair.pair[sd] = std::move(listC);
                 chaseVec[i].pair[sd] = workingPair.pair[sd];
             }
         } /// for sd
@@ -652,10 +520,7 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
         std::swap(wSide, oppSide);
         std::swap(wSd, oSd);
     } /// for i
-    
-//    assert(workingPair.pair[0].list.empty() || workingPair.pair[0].list.begin()->victim.side == Side::black);
-//    assert(workingPair.pair[1].list.empty() || workingPair.pair[1].list.begin()->victim.side == Side::white);
-    
+
 #ifdef _DEBUG_PRINT_
     if (debug_print) {
         std::cout << "workingPair 0 (black) " << workingPair.pair[0].toString() << std::endl;
@@ -665,7 +530,7 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
     
     if (!workingPair.isEmpty() && addingCnt >= 4) {
         auto r = evaluate2();
-        if (r.result == GameResultType::draw) {
+        if (r.result == ResultType::draw) {
             return false;
         }
     }

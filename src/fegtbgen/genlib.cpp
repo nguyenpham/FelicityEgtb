@@ -1,8 +1,7 @@
 /**
  This file is part of Felicity Egtb, distributed under MIT license.
 
- * Copyright (c) 2024 Nguyen Hong Pham (github@nguyenpham)
- * Copyright (c) 2024 developers
+ Copyright (c) 2019-2026 Nguyen Hong Pham (github@nguyenpham)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -28,7 +27,7 @@
 #include <random>
 #include <cmath>
 
-// for scaning files from a given path
+// for scanning files from a given path
 #ifdef _WIN32
 
 #include <windows.h>
@@ -43,6 +42,7 @@
 #endif
 
 #include "genlib.h"
+#include "fegtb/fegtb.h"
 
 
 namespace fegtb {
@@ -71,9 +71,9 @@ std::string GenLib::extractBetweenString(const std::string& string, const std::s
     
     auto start_position = string.find(s0);
     if (start_position != std::string::npos) {
-        ++start_position; // start after the double quotes.
-        // look for end position;
-        auto end_position = string.find(s1);
+        start_position += s0.size(); // start after the opening string
+        // look for end position, after the start one
+        auto end_position = string.find(s1, start_position);
         if (end_position != std::string::npos) {
             found_text = string.substr(start_position, end_position - start_position);
         }
@@ -136,67 +136,10 @@ void GenLib::createFolder(std::string dirname) {
 
 
 #else
-//std::vector<std::string> GenLib::listdir(std::string dirname) {
-//    DIR* d_fh;
-//    struct dirent* entry;
-//
-//    std::vector<std::string> vec;
-//
-//    while( (d_fh = opendir(dirname.c_str())) == NULL) {
-//        //        std::cerr << "Couldn't open directory: %s\n", dirname.c_str());
-//        return vec;
-//    }
-//
-//    dirname += "/";
-//
-//    while ((entry=readdir(d_fh)) != NULL) {
-//
-//        // Don't descend up the tree or include the current directory
-//        if(strncmp(entry->d_name, "..", 2) != 0 &&
-//           strncmp(entry->d_name, ".", 1) != 0) {
-//
-//            // If it's a directory print it's name and recurse into it
-//            if (entry->d_type == DT_DIR) {
-//                auto vec2 = listdir(dirname + entry->d_name);
-//                vec.insert(vec.end(), vec2.begin(), vec2.end());
-//            }
-//            else {
-//                auto s = dirname + entry->d_name;
-//                vec.push_back(s);
-//            }
-//        }
-//    }
-//
-//    closedir(d_fh);
-//    return vec;
-//}
 
 void GenLib::createFolder(std::string dirname) {
     mkdir(dirname.c_str(), 0777);
 }
-
-//i64 GenLib::getFileSize(const std::string& fileName)
-//{
-//    std::ifstream file(fileName.c_str(), std::ifstream::in | std::ifstream::binary);
-//
-//    if(!file.is_open()) {
-//        return -1;
-//    }
-//    file.ignore( std::numeric_limits<std::streamsize>::max() );
-//    std::streamsize length = file.gcount();
-//    file.clear();   //  Since ignore will have set eof.
-//    file.seekg( 0, std::ios_base::beg );
-//    return (int)length;
-//}
-//
-//i64 GenLib::getFileSize(const std::string& fileName)
-//{
-//    struct stat st;
-//    if(stat(fileName.c_str(), &st) != 0) {
-//        return 0;
-//    }
-//    return st.st_size;
-//}
 
 #endif
 
@@ -239,9 +182,6 @@ std::string GenLib::currentTimeDate() {
 }
 
 std::string GenLib::formatString(uint64_t num, bool format) {
-    if (num < 0) {
-        return "*** overflow ***";
-    }
     char buf[64];
 
     if (format) {
@@ -260,13 +200,13 @@ std::string GenLib::formatString(uint64_t num, bool format) {
             auto d = k / f;
             k = k % f;
             if (d != 0 || p != buf) {
-                snprintf(p, 6, p != buf ? wzero : wozr, d);
+                snprintf(p, 6, p != buf ? wzero : wozr, (long long)d);
                 p += strlen(p);
             }
         }
-        snprintf(p, 32, p != buf ? wzero : wozr, k);
+        snprintf(p, 32, p != buf ? wzero : wozr, (long long)k);
     } else {
-        snprintf(buf, sizeof(buf), "%lld", num);
+        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)num);
     }
 
     return buf;
@@ -311,7 +251,7 @@ std::string GenLib::formatPeriod(int seconds) {
 
 
 std::string GenLib::number_percent(i64 num, i64 sz) {
-    return formatString(num) + " (" + std::to_string(num * 100 / sz) + "%)";
+    return formatString(num) + " (" + std::to_string(num * 100 / std::max<i64>(1, sz)) + "%)";
 }
 
 int GenLib::fitBitSizeToStoreValue(int value) {
@@ -362,3 +302,75 @@ uint64_t GenLib::rand64()
     uint64_t n = ((uint64_t)rand() << 32) | (uint64_t)rand();
     return n;
 }
+
+std::chrono::milliseconds::rep GenLib::now()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool GenLib::isInteger(const std::string& str)
+{
+    return !str.empty() && str.find_first_not_of("0123456789") == std::string::npos;
+}
+
+#ifdef _CHESS_
+const std::string GenLib::pieceTypeName = ".kqrbnp";
+
+int GenLib::flip(int pos, banksia::FlipMode flipMode)
+{
+    return banksia::ChessBoard::csFlip(pos, flipMode);
+}
+
+int GenLib::charactorToPieceType(char ch)
+{
+    return banksia::chessCharactorToPieceType(ch);
+}
+#else
+const std::string GenLib::pieceTypeName = ".kabrcnp";
+
+int GenLib::flip(int pos, banksia::FlipMode flipMode)
+{
+    return banksia::XqBoard::xqflip(pos, flipMode);
+}
+
+int GenLib::charactorToPieceType(char ch)
+{
+    return banksia::xqCharactorToPieceType(ch);
+}
+#endif
+
+banksia::FlipMode GenLib::flip(banksia::FlipMode oMode, banksia::FlipMode flipMode)
+{
+    return banksia::BoardCore::flip(oMode, flipMode);
+}
+
+/// Last in the file on purpose: <windows.h> brings macros (min, max, ERROR, ...) that must not reach
+/// any other code of this file
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+long long fegtb::GenLib::freePhysicalMemory()
+{
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (long long)m.ullAvailPhys : 0;
+}
+#else
+#include <unistd.h>
+long long fegtb::GenLib::freePhysicalMemory()
+{
+    long long page = sysconf(_SC_PAGESIZE);
+#ifdef _SC_AVPHYS_PAGES
+    long long pages = sysconf(_SC_AVPHYS_PAGES);
+    return pages > 0 && page > 0 ? pages * page : 0;
+#else
+    long long pages = sysconf(_SC_PHYS_PAGES);
+    return pages > 0 && page > 0 ? pages * page / 2 : 0;
+#endif
+}
+#endif
