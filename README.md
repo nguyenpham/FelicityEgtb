@@ -155,7 +155,7 @@ The same 145 endgames of 3-5 men in the three formats:
 |---|---|---|---|
 | metric | WDL + DTZ50 | DTM | DTM |
 | shows the shortest mate | no | yes | yes |
-| size on disk | WDL 396 MB + DTZ 588 MB = **0.98 GB** | **7.03 GB** | **8.12 GB** both sides; **3.55 GB** one-side cut |
+| size on disk | WDL 396 MB + DTZ 588 MB = **0.98 GB** | **7.03 GB** | **8.12 GB** both sides; **3.55 GB** one-side cut; **2.78 GB** cut as published (below) |
 | probe, block not yet decoded | WDL **0.5-1 µs**, DTZ **1-6 µs** | **~200 µs** | **~45 µs** |
 | probe, block already decoded | (memory-mapped, as above) | | **0.1-0.3 µs** |
 
@@ -175,10 +175,31 @@ What the table says:
   miss, Felicity a block of 4,096 bytes.
 * **The one-side cut** keeps only the White-to-move files (44 % of the full set) and gives exactly the same values:
   a Black-to-move position is rebuilt from its children, about 20 times slower than a direct probe, still fast
-  enough for a GUI or for adjudication.
+  enough for a GUI or for adjudication. The published set is the cut repacked with a better piece order per
+  endgame: 2.78 GB.
 
 Details: [docs/CompressionSummary.md](docs/CompressionSummary.md), [docs/KeySpeed.md](docs/KeySpeed.md),
 [docs/OneSideCut.md](docs/OneSideCut.md).
+
+
+Chess tablebases to download
+============================
+
+The chess 3-5 men set (145 endgames, DTM, one-side cut, 2.78 GB) is published as the release
+[`felicity-chess5men`](https://github.com/nguyenpham/BanksiaChessHub/releases/tag/felicity-chess5men) of
+<https://github.com/nguyenpham/BanksiaChessHub>, free under the MIT license:
+
+| file | what | endgames | size |
+|---|---|---:|---:|
+| `felicity-chess-3-4men.zip` | all 3 and 4 men | 35 | 12.8 MB |
+| `felicity-chess-5men-part1.zip` | 5 men: one piece against two, three pieces against a bare king | 55 | 1.03 GB |
+| `felicity-chess-5men-part2.zip` | 5 men: two pieces against one | 55 | 1.73 GB |
+
+A 5-men part needs the 3-4 men. All zips unpack into the same folder `felicity-chess/`; point the program at that
+folder. `SHA256SUMS.txt` lists the zips and every file inside them, and every file also carries its own checksum
+(`fegtbsum verify FOLDER`). The Banksia GUI downloads and uses them directly (*Tools › Download › Felicity*).
+
+These files need the prober of version 1.0 (`src/fegtb` of this repository); the 2024 prober refuses them.
 
 
 Xiangqi tablebases to download
