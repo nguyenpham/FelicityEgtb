@@ -7,6 +7,7 @@ Start with [WhatsNew.md](WhatsNew.md) for what changed since the 2024 version, a
 | Page | What it is |
 |---|---|
 | [WhatsNew.md](WhatsNew.md) | what is new since the 2024 version |
+| [WhyFelicity.md](WhyFelicity.md) | **why not, and why, Felicity EGTB**: Syzygy is smaller and faster; DTM gives the shortest mate where DTZ lines wander (examples with board pictures); smaller and faster than Gaviota/Nalimov; where to download |
 | [Build.md](Build.md) | how to build (CMake, options), using only the prober in another program, build results |
 | [Files.md](Files.md) | the source tree, endgame names and the data files |
 | [Generation.md](Generation.md) | how endgames are generated and verified, memory for sub-endgames, `-vbyside` |
