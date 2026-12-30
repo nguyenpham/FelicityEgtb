@@ -289,6 +289,11 @@ Options that worked before but were missing from `-h` are now listed there:
   `-perplimit`, 5 when it passes its memory limit, 7 when the codebook overflow table is full.
 * `-notempfiles` is gone.
 
+## 6b. After 1.0
+
+* Xiangqi generator, 2026-12-30: the **perpetual chase** search accepted a verdict against either side, and missed chases
+  in which the chased side gives a check now and then. Both are fixed; tables with perpetual chases change.
+
 ## 7. Still open
 
 * Jieqi: no generator yet.

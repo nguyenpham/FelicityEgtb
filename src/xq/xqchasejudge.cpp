@@ -413,6 +413,29 @@ bool XqChaseJudge::areAllChasesLegal(int attackerSd) const {
     return false;
 }
 
+bool XqChaseJudge::isChaseCycle(XqBoard& board, Side side)
+{
+    assert(chaser != Side::none);
+    /// guilty before the closing position and with it. Before: a mutual chase whose other half shows only there
+    /// stays a draw (AXF Appendix 3). With it: a chase that breaks off at the closing move is none
+    /// The chased side checking on every move is a perpetual check: it is the guilty one
+    auto free = false;
+    for (auto i = 0; i < addingCnt && !free; i++) {
+        free = !chaserInCheck[i] && ((i & 1) != 0);     /// odd boards: the chaser to move
+    }
+    if (!free) {
+        return false;
+    }
+
+    const auto guilty = chaser == Side::white ? ResultType::loss : ResultType::win;
+    if (evaluate2().result != guilty) {
+        return false;
+    }
+    auto ok = addBoard(board, side) && evaluate2().result == guilty;
+    removeLastBoard();
+    return ok;
+}
+
 void XqChaseJudge::removeLastBoard()
 {
     assert(addingCnt > 0);
@@ -432,9 +455,15 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
         chaseVec.clear();
     }
         
-    if (board.isIncheck(side)) {
+    /// A chaser that also gives check is not chasing all the time (one check one chase: allowed). But a chaser in
+    /// check stays a chaser: the chased side may check now and then (AXF games 37 and 50). Until 2026-12-30 any check
+    /// ended the line, and such chases were missed
+    auto incheck = board.isIncheck(side);
+    if (incheck && side != chaser) {
         return false;
     }
+    chaserInCheck.resize(ac);
+    chaserInCheck.push_back(incheck ? 1 : 0);
 
     auto wSide = side;
     auto wSd = static_cast<int>(wSide);
@@ -451,7 +480,7 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
     }
     
     /// chase list by side pieces (pieces on oppSide being attacked)
-    XqChaseList xx(board, side);
+    XqChaseList xx(board, side, incheck);
 
 
     while (ac >= static_cast<int>(atkVec.size())) {
@@ -471,6 +500,10 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
         std::swap(wSd, oSd);
     }
 
+    /// chaseVec keeps the steps of longer lines searched before: areAllChasesLegal must not see them (2026-12-30)
+    for (auto && c : chaseVec) {
+        c.reset();
+    }
     workingPair.reset();
     workingPair.pair[wSd] = atkVec[1].pair[wSd];
     workingPair.pair[oSd] = atkVec[0].pair[oSd];
@@ -530,7 +563,15 @@ bool XqChaseJudge::addBoard(XqBoard& board, Side side)
     
     if (!workingPair.isEmpty() && addingCnt >= 4) {
         auto r = evaluate2();
-        if (r.result == ResultType::draw) {
+        /// both sides chase so far: not a draw yet, one of them may stop later in the cycle (2026-12-30)
+        if (r.result == ResultType::draw && r.reason != ReasonType::bothperpetualchase) {
+            return false;
+        }
+    }
+
+    if (chaser != Side::none) {
+        auto c = static_cast<int>(chaser);
+        if (workingPair.pair[c].list.empty() || areAllChasesLegal(c)) {
             return false;
         }
     }

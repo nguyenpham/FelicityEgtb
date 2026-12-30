@@ -1061,6 +1061,7 @@ void EgtbGenDb::perpetuation_thread_detect_checkchase(int threadIdx)
                 {
                     PerpPathSet idxSet(idx);
                     XqChaseJudge xqChaseJudge;
+                    xqChaseJudge.chaser = getXSide(side);
 
                     perpetuation_start(rcd, side); if (perpNodeLimit > 0) rcd.perpStartFen += " (chase search)";
                     auto t0 = perpNodeLimit > 0 ? GenLib::now() : 0;
@@ -1157,6 +1158,7 @@ void EgtbGenDb::perpetuation_thread_detect_chase(int threadIdx)
                                 
                 PerpPathSet idxSet(idx);
                 XqChaseJudge xqChaseJudge;
+                xqChaseJudge.chaser = getXSide(side);
 
                 auto v = perpetual_chase_evasion(rcd, idx, side, idx, idxSet, xqChaseJudge);
                 
@@ -1309,8 +1311,10 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThread
                         chasing = false;
                     } else {
                         /// the position is in a repetition -> query chase result
-                        auto r = chaseJudge.evaluate();
-                        chasing = r.result == ResultType::win || r.result == ResultType::loss;
+                        /// The verdict must be against SIDE, the chaser of this search. Until 2026-12-30 a verdict
+                        /// against either side counted, and tables got false wins and losses
+                        assert(chaseJudge.chaser == side);
+                        chasing = chaseJudge.isChaseCycle(*rcd.board, getXSide(side));
                         if (chasing) {
                             std::map<i64, Side> m;
                             m[idx] = side;

@@ -39,8 +39,10 @@ public:
 
     XqChaseList() {}
 
-    XqChaseList(XqBoard& board, Side side) {
-        build(board, side);
+    /// standing: list the captures that are not legal at the moment too (SIDE is in check): the attacks that stand
+    /// on the board, so answering the check does not look like making them
+    XqChaseList(XqBoard& board, Side side, bool standing = false) {
+        build(board, side, standing);
     }
 
     bool isEmpty() const { return list.empty(); }
@@ -68,7 +70,7 @@ public:
     static bool ignoreSubverstProtection;
 
 private:
-    void build(XqBoard& board, Side side);
+    void build(XqBoard& board, Side side, bool standing);
 
 };
 

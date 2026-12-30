@@ -148,8 +148,10 @@ void EgtbFileStats::createStats(EgtbFile* egtbFile, bool pickSamples)
                     pc.perpCnt++;
                     auto ascore = std::abs(score);
                     if (ascore == EGTB_SCORE_PERPETUAL_CHECK || ascore == EGTB_SCORE_PERPETUAL_CHASE) {
-                        auto k = ascore == EGTB_SCORE_PERPETUAL_CHECK ? 0 : 1;
-                        if (score < 0) k += 2;
+                        /// check won, check lost, chase won, chase lost: the order print() reads. Until 2026-12-30
+                        /// check won, chase won, check lost, chase lost was stored, so the .txt files' split was wrong
+                        auto k = ascore == EGTB_SCORE_PERPETUAL_CHECK ? 0 : 2;
+                        if (score < 0) k++;
                         pc.perpetuals[sd][k]++;
                         if (pickSamples) {
                             pc.events.push_back({ idx, sd, score });

@@ -34,7 +34,7 @@ bool XqChaseList::ignoreSubverstProtection = true; //false;
  * Build the chase list for the given board and side
  * side will be the side of attackers
  */
-void XqChaseList::build(XqBoard& board, Side side)
+void XqChaseList::build(XqBoard& board, Side side, bool standing)
 {
     isBuilt = true;
 
@@ -78,7 +78,7 @@ void XqChaseList::build(XqBoard& board, Side side)
         assert(board.isHashKeyValid());
 #endif
         /// Make sure if the capture move is legal
-        if (!board.isIncheck(side)) {
+        if (standing || !board.isIncheck(side)) {
             auto attacker = board.getPiece(move.dest);
             auto beProtected = false;
             assert(attacker.side == side);
