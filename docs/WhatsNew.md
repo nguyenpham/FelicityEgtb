@@ -293,6 +293,9 @@ Options that worked before but were missing from `-h` are now listed there:
 
 * Xiangqi generator, 2026-12-30: the **perpetual chase** search accepted a verdict against either side, and missed chases
   in which the chased side gives a check now and then. Both are fixed; tables with perpetual chases change.
+* Same day: a chase into a position the chaser already loses by a perpetual is now a losing move (12 more chases in `kraakca`),
+  and the chase search is kept inside the cells where a chase can go on: the same tables with far fewer nodes.
+  `-nochaseprune` turns that filter off, for comparisons.
 
 ## 7. Still open
 

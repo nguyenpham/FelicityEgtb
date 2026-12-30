@@ -586,6 +586,10 @@ i64 EgtbGenDb::perpetuation_detect()
     if (egtbVerbose) {
         std::cout << "\tperpetuation_detect checks & chases BEGIN" << std::endl;
     }
+
+    if (perpChasePrune) {
+        perpetual_chase_filter();
+    }
     
     resetAllThreadRecordCounters();
     resetDynamicRanges(egtbFile->getSize());
@@ -632,6 +636,9 @@ i64 EgtbGenDb::perpetuation_detect()
     if (monitor.joinable()) {
         monitor.join();
     }
+
+    chaseCells.clear();
+    chaseCellsOn = false;
 
     auto changeCnt = allThreadChangeCount();
     if (egtbVerbose) {
@@ -1058,7 +1065,7 @@ void EgtbGenDb::perpetuation_thread_detect_checkchase(int threadIdx)
 
                 
                 /// chase
-                {
+                if (!chaseCellsOn || perpetual_chase_chased_stays(*rcd.board2, idx, side)) {
                     PerpPathSet idxSet(idx);
                     XqChaseJudge xqChaseJudge;
                     xqChaseJudge.chaser = getXSide(side);
@@ -1216,6 +1223,7 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_evasion(EgtbGenThrea
 
             if (!idxSet.has(r.second)
                 && (move.piece.type != static_cast<int>(PieceType::pawn) || abs(move.dest - move.from) != 9)
+                && (!chaseCellsOn || r.second < 0 || chaseCells.has(CellSet::key(r.second, static_cast<int>(getXSide(side)))))
                 ) {
                 assert(r.second >= 0);
                 idxSet.insert(r.second);
@@ -1288,9 +1296,9 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThread
         
         auto score = r.first; /// score in xside view
         
-        if (r.second < 0 && score > 0 && EgtbFile::isPerpetualScore(score)) {
-            /// a capture into a sub-endgame position the chasing side loses (a known perpetual value):
-            /// a losing move, not followed
+        if (score > 0 && EgtbFile::isPerpetualScore(score)) {
+            /// a position the chasing side already loses by a perpetual value, in a sub-endgame or in this one (rule D2,
+            /// 2026-12-30): a losing move, not followed
         } else if (score == EGTB_SCORE_UNSET
             || (score > 0 && EgtbFile::isPerpetualScore(score))
             ) {
@@ -1363,6 +1371,141 @@ std::vector<std::map<i64, Side>> EgtbGenDb::perpetual_chase_attack(EgtbGenThread
     chaseJudge.removeLastBoard();
     return rVec;
 } /// perpetual_chase_attack
+
+/// The cells where a chase can go on (docs/ChaseSide.md 6), as a fixed point without paths. X = the chaser, Z = the
+/// chased side. S = the X-to-move cells the evasion follows, in which every legal move of X
+///   - loses (a leaf of perpetual_chase_attack), or
+///   - is a quiet move, no pawn advance, into a cell perpetual_chase_attack follows, where Z is not in check, X
+///     attacks something and Z has a move into S.
+/// perpetual_chase_attack can only succeed in cells of S: a cell outside has a move that ends the chase whatever the line.
+/// So the search asks only cells of S and starts only from Z cells with a move into S. A cell taken out never
+/// lets another one stay: the order of the threads does not matter. The scores are those at the start of the lap; what
+/// a start fills during the lap is seen by the next lap, and the last lap changes nothing.
+void EgtbGenDb::perpetual_chase_filter()
+{
+    auto t0 = GenLib::now();
+    chaseCells.init(egtbFile->getSize());
+    std::atomic<i64> cnt { 0 };
+    for (auto && r : threadRecordVec) {
+        r.createBoards();
+    }
+    parallelRanges(egtbFile->getSize(), [&](int threadIdx, i64 fromIdx, i64 toIdx) {
+        auto& rcd = threadRecordVec.at(threadIdx);
+        for (auto idx = fromIdx; idx < toIdx; idx++) {
+            for (auto sd = 0, ready = 0; sd < 2; ++sd) {
+                auto side = static_cast<Side>(sd);
+                auto score = egtbFile->getBufScore(idx, side);
+                if (score != EGTB_SCORE_UNSET
+                    && !(score < 0 && EgtbFile::isPerpetualScore(score) && score != -EGTB_SCORE_PERPETUAL_CHECK)) {
+                    continue;
+                }
+                if (!ready) {
+                    egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white);
+                    rcd.board->_setFenComplete();
+                    ready = 1;
+                }
+                if (perpetual_chase_chaser_stays(rcd, side, true)) {
+                    chaseCells.add(CellSet::key(idx, sd));
+                    cnt++;
+                }
+            }
+        }
+    });
+
+    auto first = cnt.load();
+    auto rounds = 0;
+    for (std::atomic<i64> removed { 1 }; cnt > 0 && removed > 0; rounds++) {
+        removed = 0;
+        parallelRanges(egtbFile->getSize(), [&](int threadIdx, i64 fromIdx, i64 toIdx) {
+            auto& rcd = threadRecordVec.at(threadIdx);
+            for (auto idx = fromIdx; idx < toIdx; idx++) {
+                auto k = CellSet::key(idx, 0);
+                if (!chaseCells.pages[k / CellSet::PageBits].load(std::memory_order_acquire)) {
+                    idx = std::min(toIdx, (k / CellSet::PageBits + 1) * CellSet::PageBits / 2) - 1;
+                    continue;
+                }
+                for (auto sd = 0; sd < 2; ++sd) {
+                    if (!chaseCells.has(k + sd)) {
+                        continue;
+                    }
+                    egtbFile->setupBoard(*rcd.board, idx, FlipMode::none, Side::white);
+                    rcd.board->_setFenComplete();
+                    if (!perpetual_chase_chaser_stays(rcd, static_cast<Side>(sd), false)) {
+                        chaseCells.remove(k + sd);
+                        removed++;
+                    }
+                }
+            }
+        });
+        cnt -= removed;
+    }
+    chaseCells.compact();
+    chaseCellsOn = true;
+    std::cout << "\tperpetuation chase filter, lap " << perpLap << ": cells " << first << ", after " << rounds << " rounds "
+              << cnt << ", " << (GenLib::now() - t0) / 1000 << " s" << std::endl;
+}
+
+/// rcd.board = the cell, SIDE = the chaser, to move. first: the conditions that do not depend on S; else only those that do
+bool EgtbGenDb::perpetual_chase_chaser_stays(EgtbGenThreadRecord& rcd, const Side side, bool first)
+{
+    auto xside = getXSide(side);
+    Hist hist;
+    auto any = false, ok = true;
+    auto& moves = rcd.perpMoveBuf(1);
+    rcd.board->gen(moves, side);
+    for (auto && move : moves) {
+        rcd.board->make(move, hist);
+        auto r = perpetual_chase_probe(rcd, hist);
+        auto score = r.first;   /// in the view of the chased side
+        auto perp = EgtbFile::isPerpetualScore(score);
+
+        /// the same cases as in perpetual_chase_attack
+        if (score > 0 && perp) {
+            /// a losing move
+        } else if (score == EGTB_SCORE_UNSET) {
+            any = true;
+            if (r.second < 0) {
+                ok = false;
+            } else if (first) {
+                ok = (move.piece.type != static_cast<int>(PieceType::pawn) || abs(move.dest - move.from) != 9)
+                    && !rcd.board->isIncheck(xside) && !XqChaseList(*rcd.board, side).isEmpty();
+            } else {
+                ok = perpetual_chase_chased_stays(*rcd.board2, r.second, xside);
+            }
+        } else if (score <= EGTB_SCORE_DRAW) {
+            ok = false;
+        }
+        rcd.board->takeBack(hist);
+        if (!ok) {
+            return false;
+        }
+    }
+    return any;
+}
+
+/// SIDE, chased and to move at IDX, has a move into the set
+bool EgtbGenDb::perpetual_chase_chased_stays(GenBoard& board, i64 idx, const Side side)
+{
+    egtbFile->setupBoard(board, idx, FlipMode::none, Side::white);
+    board._setFenComplete();
+    auto xsd = static_cast<int>(getXSide(side));
+    static thread_local std::vector<MoveFull> moves;
+    moves.clear();
+    board.gen(moves, side);
+    Hist hist;
+    for (auto && move : moves) {
+        if (!board.isEmpty(move.dest) || (move.piece.type == static_cast<int>(PieceType::pawn) && abs(move.dest - move.from) == 9)) {
+            continue;
+        }
+        board.make(move, hist);
+        auto in = !board.isIncheck(side) && chaseCells.has(CellSet::key(egtbFile->getIdx(board).key, xsd));
+        board.takeBack(hist);
+        if (in) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /// return score-idx
 std::pair<int, i64> EgtbGenDb::perpetual_chase_probe(EgtbGenThreadRecord& rcd, const banksia::Hist& hist)

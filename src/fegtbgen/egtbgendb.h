@@ -126,6 +126,7 @@ public:
     /// from) is searched, single-threaded, with no node limit, for at most S seconds (default 1800),
     /// printing its nodes, the time and the nodes per depth every 2^26 nodes. Then the program exits,
     /// writing nothing: code 0 if the search ended, 4 if the time ran out
+    static bool perpChasePrune;   /// the chase search stays inside perpetual_chase_filter's cells; -nochaseprune: off (comparisons)
     static std::string perpProbeFen;
     static int perpProbeLap;
     static i64 perpProbeSeconds;
@@ -338,6 +339,46 @@ void perpetuation_propaganda(int lap);
     
     
     std::pair<int, i64> perpetual_chase_probe(EgtbGenThreadRecord&, const banksia::Hist&);
+
+    /// A set of (index, side) cells, one bit each, in pages made when first used: the cells are few and clustered,
+    /// a whole bitmap would be 2.2 GB for the largest 1-1 endgames
+    struct CellSet {
+        static constexpr i64 PageBits = 1 << 12;
+        std::vector<std::atomic<std::atomic<u64>*>> pages;
+        void init(i64 cells) { clear(); pages = std::vector<std::atomic<std::atomic<u64>*>>((cells * 2 + PageBits - 1) / PageBits); }
+        void clear() { for (auto && p : pages) delete[] p.load(); pages.clear(); }
+        ~CellSet() { clear(); }
+        static i64 key(i64 idx, int sd) { return idx * 2 + sd; }
+        bool has(i64 k) const {
+            auto p = pages[k / PageBits].load(std::memory_order_acquire);
+            return p && ((p[k % PageBits / 64].load(std::memory_order_relaxed) >> (k & 63)) & 1);
+        }
+        void add(i64 k) {
+            auto& slot = pages[k / PageBits];
+            auto p = slot.load(std::memory_order_acquire);
+            if (!p) {
+                auto n = new std::atomic<u64>[PageBits / 64];
+                for (auto i = 0; i < PageBits / 64; i++) n[i].store(0, std::memory_order_relaxed);
+                if (slot.compare_exchange_strong(p, n)) p = n; else delete[] n;
+            }
+            p[k % PageBits / 64].fetch_or(u64(1) << (k & 63), std::memory_order_relaxed);
+        }
+        /// frees the pages without a cell (one thread only)
+        void compact() {
+            for (auto && slot : pages) {
+                auto p = slot.load();
+                auto used = !p;
+                for (auto i = 0; !used && i < PageBits / 64; i++) used = p[i].load(std::memory_order_relaxed) != 0;
+                if (!used) { delete[] p; slot.store(nullptr); }
+            }
+        }
+        void remove(i64 k) { pages[k / PageBits].load()[k % PageBits / 64].fetch_and(~(u64(1) << (k & 63)), std::memory_order_relaxed); }
+    };
+    CellSet chaseCells;
+    bool chaseCellsOn = false;
+    void perpetual_chase_filter();
+    bool perpetual_chase_chaser_stays(EgtbGenThreadRecord&, banksia::Side side, bool first);
+    bool perpetual_chase_chased_stays(GenBoard& board, i64 idx, banksia::Side side);
 
     std::vector<std::map<i64, banksia::Side>> perpetual_chase_evasion(EgtbGenThreadRecord& rcd, const i64 idx, const banksia::Side side, const i64 startIdx, PerpPathSet&, banksia::XqChaseJudge&);
 

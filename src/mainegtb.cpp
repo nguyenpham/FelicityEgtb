@@ -112,6 +112,7 @@ static void show_usage(std::string name)
     << "               past it as past -perplimit (left out with -perpskip, else exit 5)\n"
     << "  -perpcachetotalmb N  Xiangqi, fast check search: the most the caches of all threads may use together,\n"
     << "               MB (default: free memory at each lap - 3 GB); past it a start above its share gives way\n"
+    << "  -nochaseprune  Xiangqi, comparisons only: the chase search without its filter (same results, slower)\n"
     << "  -perpskip    Xiangqi, with -perplimit: a check- or chase-search start past the limit is left out\n"
     << "               (printed: PERPETUATION SKIPPED) instead of ending the generation (exit 3)\n"
     << "\n"
@@ -386,6 +387,9 @@ int main(int argc, char* argv[])
         /// when each lap starts - 3 GB): past it, a start above its share (this / threads) as past -perplimit
         PerpCheckCache::TotalLimit = i64(std::max(256LL, std::atoll(argmap["-perpcachetotalmb"].c_str()))) << 20;
         PerpCheckCache::TotalLimitByHand = true;
+    }
+    if (argmap.find("-nochaseprune") != argmap.end()) {
+        EgtbGenDb::perpChasePrune = false;
     }
     if (argmap.find("-perpskip") != argmap.end()) {
         EgtbGenDb::perpSkip = true;   /// a check-search start past -perplimit is left out, not the end of the run

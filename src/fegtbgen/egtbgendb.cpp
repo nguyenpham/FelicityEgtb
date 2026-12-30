@@ -28,6 +28,7 @@ bool EgtbGenDb::useBackward = true;
 bool EgtbGenDb::verifyMode = true;
 i64 EgtbGenDb::perpNodeLimit = 0;
 bool EgtbGenDb::perpSkip = false;
+bool EgtbGenDb::perpChasePrune = true;
 std::string EgtbGenDb::perpProbeFen;
 int EgtbGenDb::perpProbeLap = 1;
 i64 EgtbGenDb::perpProbeSeconds = 1800;
